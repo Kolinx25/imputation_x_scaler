@@ -1,0 +1,50 @@
+                            OLS Regression Results                            
+==============================================================================
+Dep. Variable:                    auc   R-squared:                       0.085
+Model:                            OLS   Adj. R-squared:                  0.073
+Method:                 Least Squares   F-statistic:                     56.64
+Date:                Fri, 30 Oct 2026   Prob (F-statistic):           8.42e-16
+Time:                        10:27:39   Log-Likelihood:                 3903.8
+No. Observations:                2025   AIC:                            -7754.
+Df Residuals:                    1998   BIC:                            -7602.
+Df Model:                          26                                         
+Covariance Type:              cluster                                         
+====================================================================================================================================================================
+                                                                                                       coef    std err          z      P>|z|      [0.025      0.975]
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Intercept                                                                                            0.7995      0.006    129.514      0.000       0.787       0.812
+C(classifier, Sum)[S.logistic_regression]                                                            0.0080      0.001      5.470      0.000       0.005       0.011
+C(classifier, Sum)[S.random_forest]                                                               -5.09e-05      0.002     -0.029      0.977      -0.004       0.003
+C(imputation, Sum)[S.mean]                                                                           0.0014      0.000      3.253      0.001       0.001       0.002
+C(imputation, Sum)[S.median]                                                                        -0.0039      0.001     -6.191      0.000      -0.005      -0.003
+C(scaling, Sum)[S.none]                                                                             -0.0036      0.001     -3.987      0.000      -0.005      -0.002
+C(scaling, Sum)[S.robust]                                                                           -0.0008      0.001     -0.931      0.352      -0.002       0.001
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.mean]                                -0.0007      0.000     -1.572      0.116      -0.002       0.000
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.mean]                                      -0.0019      0.001     -3.083      0.002      -0.003      -0.001
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.median]                               0.0036      0.001      6.887      0.000       0.003       0.005
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.median]                                     0.0031      0.001      3.982      0.000       0.002       0.005
+C(classifier, Sum)[S.logistic_regression]:C(scaling, Sum)[S.none]                                   -0.0039      0.001     -3.144      0.002      -0.006      -0.001
+C(classifier, Sum)[S.random_forest]:C(scaling, Sum)[S.none]                                          0.0037      0.001      3.993      0.000       0.002       0.006
+C(classifier, Sum)[S.logistic_regression]:C(scaling, Sum)[S.robust]                                  0.0045      0.001      5.126      0.000       0.003       0.006
+C(classifier, Sum)[S.random_forest]:C(scaling, Sum)[S.robust]                                        0.0007      0.001      0.820      0.412      -0.001       0.002
+C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.none]                                                  -0.0004      0.000     -1.122      0.262      -0.001       0.000
+C(imputation, Sum)[S.median]:C(scaling, Sum)[S.none]                                                 0.0032      0.000      6.749      0.000       0.002       0.004
+C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.robust]                                                 0.0021      0.000      4.481      0.000       0.001       0.003
+C(imputation, Sum)[S.median]:C(scaling, Sum)[S.robust]                                              -0.0060      0.001     -7.248      0.000      -0.008      -0.004
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.none]         0.0002      0.000      0.495      0.621      -0.001       0.001
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.none]               0.0003      0.000      0.914      0.361      -0.000       0.001
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.median]:C(scaling, Sum)[S.none]      -0.0033      0.000     -7.611      0.000      -0.004      -0.002
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.median]:C(scaling, Sum)[S.none]            -0.0031      0.000     -6.910      0.000      -0.004      -0.002
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.robust]      -0.0021      0.000     -4.420      0.000      -0.003      -0.001
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.mean]:C(scaling, Sum)[S.robust]            -0.0019      0.000     -3.986      0.000      -0.003      -0.001
+C(classifier, Sum)[S.logistic_regression]:C(imputation, Sum)[S.median]:C(scaling, Sum)[S.robust]     0.0061      0.001      7.579      0.000       0.004       0.008
+C(classifier, Sum)[S.random_forest]:C(imputation, Sum)[S.median]:C(scaling, Sum)[S.robust]           0.0058      0.001      6.935      0.000       0.004       0.007
+==============================================================================
+Omnibus:                       56.285   Durbin-Watson:                   0.491
+Prob(Omnibus):                  0.000   Jarque-Bera (JB):               60.553
+Skew:                          -0.421   Prob(JB):                     7.10e-14
+Kurtosis:                       2.908   Cond. No.                         5.20
+==============================================================================
+
+Notes:
+[1] Standard Errors are robust to cluster correlation (CRV1)

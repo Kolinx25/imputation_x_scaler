@@ -1,0 +1,4 @@
+mask_seed,n_evaluations,best_classifier,best_imputation,best_scaling,best_mean_auc,worst_mean_auc,best_minus_worst_auc
+3001,675,logistic_regression,mean,robust,0.8153544374563242,0.7558176100628932,0.059536827393431024
+3002,675,logistic_regression,mean,standard,0.8082816212438854,0.7568705800139763,0.05141104122990903
+3003,675,logistic_regression,mice,robust,0.8151798742138365,0.7587818308874913,0.05639804332634524

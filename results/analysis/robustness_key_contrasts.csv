@@ -1,0 +1,25 @@
+contrast,factor,subgroup_filter,group_axis,group_value,mean_auc_difference,n_splits,direction
+standard - none,scaling,{'classifier': 'rbf_svm'},repeat,1,0.0209186909185999,5,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},repeat,2,0.02140445072579222,5,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},repeat,3,0.021076485229686116,5,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},repeat,4,0.02194882376852758,5,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},repeat,5,0.02414007203331002,5,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},mask_seed,3001,0.022062686194687483,25,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},mask_seed,3002,0.021981853798646055,25,positive
+standard - none,scaling,{'classifier': 'rbf_svm'},mask_seed,3003,0.021648573612215966,25,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},repeat,1,0.004626762874115246,5,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},repeat,2,0.0036552047474819696,5,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},repeat,3,0.0020395918433368113,5,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},repeat,4,0.0024201169308895785,5,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},repeat,5,0.004094521189728076,5,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},mask_seed,3001,0.002885264501161453,25,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},mask_seed,3002,0.0034596149969007683,25,positive
+standard - none,scaling,{'classifier': 'logistic_regression'},mask_seed,3003,0.003756839053268788,25,positive
+mice - mean,imputation,{},repeat,1,0.0002696976672938112,5,positive
+mice - mean,imputation,{},repeat,2,0.0007955756037484774,5,positive
+mice - mean,imputation,{},repeat,3,0.0012870937944636192,5,positive
+mice - mean,imputation,{},repeat,4,-0.00017397306607374048,5,negative
+mice - mean,imputation,{},repeat,5,0.0018529915737125406,5,positive
+mice - mean,imputation,{},mask_seed,3001,0.0004427093713587782,25,positive
+mice - mean,imputation,{},mask_seed,3002,0.0009400437942036355,25,positive
+mice - mean,imputation,{},mask_seed,3003,0.001036078178324411,25,positive
