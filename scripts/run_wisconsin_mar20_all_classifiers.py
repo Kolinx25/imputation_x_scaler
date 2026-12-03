@@ -267,10 +267,12 @@ for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
                             model.fit(X_train_final, y_train)
                             if hasattr(model, "predict_proba"):
                                 val_scores_list.append(model.predict_proba(X_val_final)[:, 1])
+                                uses_probability = True
                             else:
                                 val_scores_list.append(model.decision_function(X_val_final))
+                                uses_probability = False
                         val_scores = np.mean(val_scores_list, axis=0)
-                        threshold = 0.50
+                        threshold = 0.50 if uses_probability else 0.0
                     else:
                         scaler = make_scaler(scaling)
                         if scaler is None:
