@@ -1,2 +1,0 @@
-test,coefficients_tested,chi2,df,p_value
-Imputation × scaling interaction,"C(imputation, Treatment(reference='mean'))[T.median]:C(scaling, Treatment(reference='none'))[T.standard]; C(imputation, Treatment(reference='mean'))[T.mice]:C(scaling, Treatment(reference='none'))[T.standard]; C(imputation, Treatment(reference='mean'))[T.median]:C(scaling, Treatment(reference='none'))[T.robust]; C(imputation, Treatment(reference='mean'))[T.mice]:C(scaling, Treatment(reference='none'))[T.robust]",0.6384633473083041,4,0.9586951173187788

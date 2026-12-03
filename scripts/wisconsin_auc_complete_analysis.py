@@ -97,7 +97,7 @@ print(f"Rows: {len(df)} | units: {df['unit_id'].nunique()} | splits: {df['split'
 print(f"Factor combinations per unit: {expected_conditions}")
 print("Levels:", {c: sorted(df[c].astype(str).unique()) for c in FACTORS})
 
-# ------------------- Step 1: factorial AUC analysis ---------------------
+#  Step 1: factorial AUC analysis 
 
 # Full factorial OLS with sum coding; cluster-robust covariance by split.
 formula = (
@@ -145,7 +145,7 @@ print(wald_table.to_string(index=False))
 print("\nTop AUC condition means:")
 print(cell_summary.head(10).to_string(index=False))
 
-# ---------------- Step 2: paired contrasts + uncertainty ---------------
+#  Step 2: paired contrasts + uncertainty 
 
 def unit_level_means(data, factor, extra_grouping=None):
     """
@@ -244,7 +244,7 @@ print(paired_main.to_string(index=False))
 print("\nSTEP 2: Scaling contrasts within classifier")
 print(paired_scaling.to_string(index=False))
 
-# ------------------------- Step 3: plots -------------------------------
+#  Step 3: plots 
 
 # Plot 1: mean AUC by scaling, separate panel per classifier, line per imputation.
 classifiers = sorted(df["classifier"].unique())
@@ -384,7 +384,7 @@ mask_summary.to_csv(OUT / "robustness_by_mask_seed.csv", index=False)
 
 # Track three useful contrasts across repeat and mask seed:
 # standard vs none for SVM; standard vs none for logistic regression;
-# MICE vs mean averaged over all classifier/scaling conditions.
+# Iterative-Bayesian single imputation vs mean averaged over all classifier/scaling conditions.
 key_contrasts = []
 
 contrast_specs = [

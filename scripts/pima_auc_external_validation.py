@@ -9,8 +9,11 @@ Outputs:
     project_root/results/pima_analysis/...
 
 Design follows the Wisconsin protocol where possible: 5-fold CV × 5 repeats,
-three matched MAR masks per split, mean/median/IterativeImputer (MICE-style),
+three matched MAR masks per split, mean/median/full MICE imputation,
 no/standard/robust scaling, and logistic regression/random forest/RBF-SVM.
+The MICE condition uses multiple imputation by chained equations (M=5) and
+combines classifier predictions by probability pooling (Mertens et al., 2020),
+not by Rubin's rules on model coefficients.
 Pima has eight predictors, so seven predictors are eligible for simulated MAR
 when Age is reserved as the fully observed MAR driver.
 
@@ -44,7 +47,7 @@ from sklearn.metrics import roc_auc_score, f1_score
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
 
-# ------------------------------ CONFIG ---------------------------------
+# CONFIG
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = PROJECT_ROOT / "data" / "raw" / "pima-indians-diabetes.csv"
 RESULTS_DIR = PROJECT_ROOT / "results"
@@ -64,6 +67,7 @@ N_SPLITS = 5
 N_REPEATS = 5
 N_BOOT = 5000
 BOOT_SEED = 20261021
+N_MICE_IMPUTATIONS = 5
 
 IMPUTATIONS = ["mean", "median", "mice"]
 SCALINGS = ["none", "standard", "robust"]
@@ -159,7 +163,7 @@ print("Predictors eligible for simulated MAR:", MISSINGNESS_TARGETS)
 print(f"Target simulated MAR rate: {TARGET_MISSING_RATE:.0%}; beta={MAR_BETA}")
 
 
-# -------------------------- MAR HELPERS ---------------------------------
+# MAR HELPERS 
 def standardize_driver(train_driver, val_driver):
     mean = train_driver.mean()
     std = train_driver.std(ddof=1)
@@ -200,8 +204,24 @@ def make_imputer(method):
             tol=1e-3,
             initial_strategy="median",
             skip_complete=False,
+            sample_posterior=True,
         )
     raise ValueError(f"Unknown imputation method: {method}")
+
+
+def make_mice_imputers(n_imputations):
+    """Return M independent IterativeImputer instances for full MICE."""
+    return [
+        IterativeImputer(
+            random_state=SEED_IMPUTE + m,
+            max_iter=40,
+            tol=1e-3,
+            initial_strategy="median",
+            skip_complete=False,
+            sample_posterior=True,
+        )
+        for m in range(n_imputations)
+    ]
 
 
 def make_scaler(method):
@@ -233,7 +253,7 @@ def make_classifier(name):
     raise ValueError(f"Unknown classifier: {name}")
 
 
-# ------------------------- RUN EXPERIMENT -------------------------------
+# RUN EXPERIMENT 
 cv = RepeatedStratifiedKFold(
     n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=SEED_CV
 )
@@ -266,31 +286,65 @@ for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
             raise AssertionError("MAR driver must remain observed.")
         unit_id = f"split_{split_number}_mask_{mask_number}"
 
-        # Same imputed matrices are reused across scaling/classifier conditions.
+        # Imputed matrices are reused across scaling/classifier conditions.
+        # For MICE, M completed datasets are generated once and analysed
+        # independently; predicted probabilities are pooled by averaging
+        # (Mertens et al., 2020) before AUC/F1 computation.
         for imputation in IMPUTATIONS:
-            imputer = make_imputer(imputation)
-            X_train_imp = imputer.fit_transform(X_train_mar)
-            X_val_imp = imputer.transform(X_val_mar)
-            if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
-                raise ValueError(f"Non-finite imputed values: {unit_id}, {imputation}")
+            if imputation == "mice":
+                mice_imputers = make_mice_imputers(N_MICE_IMPUTATIONS)
+                X_train_imp_list = [
+                    imp.fit_transform(X_train_mar) for imp in mice_imputers
+                ]
+                X_val_imp_list = [imp.transform(X_val_mar) for imp in mice_imputers]
+                if not all(
+                    np.isfinite(X_train_imp_list[m]).all()
+                    and np.isfinite(X_val_imp_list[m]).all()
+                    for m in range(N_MICE_IMPUTATIONS)
+                ):
+                    raise ValueError(f"Non-finite imputed values: {unit_id}, mice")
+            else:
+                imputer = make_imputer(imputation)
+                X_train_imp = imputer.fit_transform(X_train_mar)
+                X_val_imp = imputer.transform(X_val_mar)
+                if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
+                    raise ValueError(f"Non-finite imputed values: {unit_id}, {imputation}")
 
             for scaling in SCALINGS:
-                scaler = make_scaler(scaling)
-                if scaler is None:
-                    X_train_final, X_val_final = X_train_imp, X_val_imp
-                else:
-                    X_train_final = scaler.fit_transform(X_train_imp)
-                    X_val_final = scaler.transform(X_val_imp)
-
                 for classifier_name in CLASSIFIERS:
-                    model = make_classifier(classifier_name)
-                    model.fit(X_train_final, y_train)
-                    if hasattr(model, "predict_proba"):
-                        probabilities = model.predict_proba(X_val_final)[:, 1]
+                    if imputation == "mice":
+                        prob_list = []
+                        for m in range(N_MICE_IMPUTATIONS):
+                            scaler = make_scaler(scaling)
+                            if scaler is None:
+                                X_train_final = X_train_imp_list[m]
+                                X_val_final = X_val_imp_list[m]
+                            else:
+                                X_train_final = scaler.fit_transform(X_train_imp_list[m])
+                                X_val_final = scaler.transform(X_val_imp_list[m])
+                            model = make_classifier(classifier_name)
+                            model.fit(X_train_final, y_train)
+                            if hasattr(model, "predict_proba"):
+                                prob_list.append(model.predict_proba(X_val_final)[:, 1])
+                            else:
+                                prob_list.append(model.decision_function(X_val_final))
+                        probabilities = np.mean(prob_list, axis=0)
                         threshold = 0.50
                     else:
-                        probabilities = model.decision_function(X_val_final)
-                        threshold = 0.0
+                        scaler = make_scaler(scaling)
+                        if scaler is None:
+                            X_train_final, X_val_final = X_train_imp, X_val_imp
+                        else:
+                            X_train_final = scaler.fit_transform(X_train_imp)
+                            X_val_final = scaler.transform(X_val_imp)
+                        model = make_classifier(classifier_name)
+                        model.fit(X_train_final, y_train)
+                        if hasattr(model, "predict_proba"):
+                            probabilities = model.predict_proba(X_val_final)[:, 1]
+                            threshold = 0.50
+                        else:
+                            probabilities = model.decision_function(X_val_final)
+                            threshold = 0.0
                     predictions = (probabilities >= threshold).astype(int)
                     results.append(
                         {
@@ -353,7 +407,7 @@ print(
     f"Rows: {len(results_df)}; units: {results_df['unit_id'].nunique()}; splits: {len(cv_splits)}"
 )
 
-# ----------------------- STATISTICAL ANALYSIS ---------------------------
+# STATISTICAL ANALYSIS 
 df = results_df.copy()
 # Full factorial model, clustered by CV split. Treat inferential p-values as exploratory.
 formula = "auc ~ C(classifier, Sum) * C(imputation, Sum) * C(scaling, Sum)"

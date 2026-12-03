@@ -16,6 +16,7 @@ SEED_MISSING = MASTER_SEED + 1
 SEED_CV = MASTER_SEED + 2
 SEED_IMPUTE = MASTER_SEED + 3
 SEED_MODEL = MASTER_SEED + 4
+N_MICE_IMPUTATIONS = 5
 
 print(f"Data split seed: {SEED_SPLIT}")
 print(f"Missingness_sim seed: {SEED_MISSING}")
@@ -317,23 +318,25 @@ median_robust_train = median_robust_scaler.fit_transform(median_imputed_train)
 median_robust_val = median_robust_scaler.transform(median_imputed_val)
 
 
-# MICE Imputer
+# Exploratory single-imputation example with IterativeImputer
+# (the actual experiments below use full MICE with sample_posterior=True
+# and probability pooling per Mertens et al., 2020).
 mice_imputer = IterativeImputer(random_state=SEED_IMPUTE, max_iter=50)
 mice_imputed_train = mice_imputer.fit_transform(X_train_mar)
 mice_imputed_val = mice_imputer.transform(X_val_mar)
 
 
-# MICE to No Scaling
+# Iterative-Bayesian imputation to No Scaling
 mice_no_scale_train = mice_imputed_train
 mice_no_scale_val = mice_imputed_val
 
-# MICE to StandardScaler
+# Iterative-Bayesian imputation to StandardScaler
 mice_standard_scaler = StandardScaler()
 mice_standard_train = mice_standard_scaler.fit_transform(mice_imputed_train)
 mice_standard_val = mice_standard_scaler.transform(mice_imputed_val)
 
 
-# MICE to RobustScaler
+# Iterative-Bayesian imputation to RobustScaler
 mice_robust_scaler = RobustScaler()
 mice_robust_train = mice_robust_scaler.fit_transform(mice_imputed_train)
 mice_robust_val = mice_robust_scaler.transform(mice_imputed_val)
@@ -394,62 +397,84 @@ def run_condition(X_train_mar, X_val_mar, y_train, y_val, imputation, scaling):
 
     if imputation == "mean":
         imputer = SimpleImputer(strategy="mean")
+        X_train_imp = imputer.fit_transform(X_train_mar)
+        X_val_imp = imputer.transform(X_val_mar)
 
     elif imputation == "median":
         imputer = SimpleImputer(strategy="median")
+        X_train_imp = imputer.fit_transform(X_train_mar)
+        X_val_imp = imputer.transform(X_val_mar)
 
     elif imputation == "mice":
-        imputer = IterativeImputer(
-            random_state=SEED_IMPUTE,
-            max_iter=40,  # gives it enough rounds to settle
-            tol=1e-3,
-        )
-
+        # Full MICE: M independent imputations, then probability pooling
+        # (Mertens et al., 2020) across the M logistic regression models.
+        mice_imputers = [
+            IterativeImputer(
+                random_state=SEED_IMPUTE + m,
+                max_iter=40,
+                tol=1e-3,
+                sample_posterior=True,
+            )
+            for m in range(N_MICE_IMPUTATIONS)
+        ]
+        X_train_imp_list = [imp.fit_transform(X_train_mar) for imp in mice_imputers]
+        X_val_imp_list = [imp.transform(X_val_mar) for imp in mice_imputers]
     else:
         raise ValueError("Unknown imputation method")
 
-    # Fit ONLY on training data
-    X_train_imp = imputer.fit_transform(X_train_mar)
+    # 2. Scaling + model + predictions
 
-    # Apply fitted imputer to validation data
-    X_val_imp = imputer.transform(X_val_mar)
+    if imputation == "mice":
+        val_prob_list = []
+        for m in range(N_MICE_IMPUTATIONS):
+            if scaling == "none":
+                X_train_final = X_train_imp_list[m]
+                X_val_final = X_val_imp_list[m]
+            elif scaling == "standard":
+                scaler = StandardScaler()
+                X_train_final = scaler.fit_transform(X_train_imp_list[m])
+                X_val_final = scaler.transform(X_val_imp_list[m])
+            elif scaling == "robust":
+                scaler = RobustScaler()
+                X_train_final = scaler.fit_transform(X_train_imp_list[m])
+                X_val_final = scaler.transform(X_val_imp_list[m])
+            else:
+                raise ValueError("Unknown scaling method")
 
-    # 2. Scaling
+            model = LogisticRegression(
+                solver="liblinear",
+                random_state=SEED_MODEL + m,
+                max_iter=10000,
+            )
+            model.fit(X_train_final, y_train)
+            val_prob_list.append(model.predict_proba(X_val_final)[:, 1])
 
-    if scaling == "none":
-        X_train_final = X_train_imp
-        X_val_final = X_val_imp
-
-    elif scaling == "standard":
-        scaler = StandardScaler()
-
-        X_train_final = scaler.fit_transform(X_train_imp)
-        X_val_final = scaler.transform(X_val_imp)
-
-    elif scaling == "robust":
-        scaler = RobustScaler()
-
-        X_train_final = scaler.fit_transform(X_train_imp)
-        X_val_final = scaler.transform(X_val_imp)
+        val_prob = np.mean(val_prob_list, axis=0)
 
     else:
-        raise ValueError("Unknown scaling method")
+        if scaling == "none":
+            X_train_final = X_train_imp
+            X_val_final = X_val_imp
+        elif scaling == "standard":
+            scaler = StandardScaler()
+            X_train_final = scaler.fit_transform(X_train_imp)
+            X_val_final = scaler.transform(X_val_imp)
+        elif scaling == "robust":
+            scaler = RobustScaler()
+            X_train_final = scaler.fit_transform(X_train_imp)
+            X_val_final = scaler.transform(X_val_imp)
+        else:
+            raise ValueError("Unknown scaling method")
 
-    # 3. Logistic Regression
-
-    model = LogisticRegression(
-        solver="liblinear", random_state=SEED_MODEL, max_iter=10000
-    )
-
-    model.fit(X_train_final, y_train)
-
-    # 4. Predictions
-
-    val_prob = model.predict_proba(X_val_final)[:, 1]
+        model = LogisticRegression(
+            solver="liblinear", random_state=SEED_MODEL, max_iter=10000
+        )
+        model.fit(X_train_final, y_train)
+        val_prob = model.predict_proba(X_val_final)[:, 1]
 
     val_pred = (val_prob >= 0.50).astype(int)
 
-    # 5. Evaluation
+    # 3. Evaluation
 
     auc = roc_auc_score(y_val, val_prob)
 
@@ -1321,6 +1346,7 @@ MAR_DRIVER = "radius_mean"
 MAR_BETA = 0.8
 N_INCOMPLETE_PREDICTORS = 10
 MASK_SEEDS = [3001, 3002, 3003]
+N_MICE_IMPUTATIONS = 5
 
 IMPUTATIONS = ["mean", "median", "mice"]
 SCALINGS = ["none", "standard", "robust"]
@@ -1477,9 +1503,23 @@ def make_imputer(method):
             random_state=SEED_IMPUTE,
             max_iter=40,
             tol=1e-3,
+            sample_posterior=True,
         )
 
     raise ValueError(f"Unknown imputation method: {method}")
+
+
+def make_mice_imputers(n_imputations):
+    """Return M independent IterativeImputer instances for full MICE."""
+    return [
+        IterativeImputer(
+            random_state=SEED_IMPUTE + m,
+            max_iter=40,
+            tol=1e-3,
+            sample_posterior=True,
+        )
+        for m in range(n_imputations)
+    ]
 
 
 def make_scaler(method):
@@ -1574,44 +1614,85 @@ for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
 
         unit_id = f"split_{split_number}_mask_{mask_number}"
 
-        # ----------------------------------------------------
-        # Fit each imputer once, then reuse for all scalers
-        # ----------------------------------------------------
+        # Fit each imputer once (or M times for full MICE), then reuse for
+        # all scalers. For MICE, M completed datasets are generated and
+        # analysed independently; predicted probabilities are pooled by
+        # averaging (Mertens et al., 2020) before AUC/F1 computation.
         for imputation in IMPUTATIONS:
-            imputer = make_imputer(imputation)
+            if imputation == "mice":
+                mice_imputers = make_mice_imputers(N_MICE_IMPUTATIONS)
+                X_train_imp_list = [
+                    imp.fit_transform(X_train_mar) for imp in mice_imputers
+                ]
+                X_val_imp_list = [imp.transform(X_val_mar) for imp in mice_imputers]
+                if not all(
+                    np.isfinite(X_train_imp_list[m]).all()
+                    and np.isfinite(X_val_imp_list[m]).all()
+                    for m in range(N_MICE_IMPUTATIONS)
+                ):
+                    raise ValueError(
+                        f"Non-finite imputed values in {unit_id}, imputation=mice."
+                    )
+            else:
+                imputer = make_imputer(imputation)
 
-            X_train_imp = imputer.fit_transform(X_train_mar)
-            X_val_imp = imputer.transform(X_val_mar)
+                X_train_imp = imputer.fit_transform(X_train_mar)
+                X_val_imp = imputer.transform(X_val_mar)
 
-            if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
-                raise ValueError(
-                    f"Non-finite imputed values in {unit_id}, imputation={imputation}."
-                )
+                if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
+                    raise ValueError(
+                        f"Non-finite imputed values in {unit_id}, imputation={imputation}."
+                    )
 
             # Three scaling conditions
             for scaling in SCALINGS:
-                scaler = make_scaler(scaling)
-
-                if scaler is None:
-                    X_train_final = X_train_imp
-                    X_val_final = X_val_imp
-                else:
-                    X_train_final = scaler.fit_transform(X_train_imp)
-                    X_val_final = scaler.transform(X_val_imp)
-
-                # Three classifiers on the same transformed data
+                # Three classifiers on the (possibly multiply imputed) data
                 for classifier_name in CLASSIFIERS:
-                    model = make_classifier(classifier_name)
-                    model.fit(X_train_final, y_train)
+                    if imputation == "mice":
+                        val_scores_list = []
+                        for m in range(N_MICE_IMPUTATIONS):
+                            scaler = make_scaler(scaling)
+                            if scaler is None:
+                                X_train_final = X_train_imp_list[m]
+                                X_val_final = X_val_imp_list[m]
+                            else:
+                                X_train_final = scaler.fit_transform(X_train_imp_list[m])
+                                X_val_final = scaler.transform(X_val_imp_list[m])
 
-                    # Use probabilities when available; otherwise use the
-                    # SVM decision function (native threshold = 0)
-                    if hasattr(model, "predict_proba"):
-                        val_scores = model.predict_proba(X_val_final)[:, 1]
+                            model = make_classifier(classifier_name)
+                            model.fit(X_train_final, y_train)
+
+                            if hasattr(model, "predict_proba"):
+                                val_scores_list.append(
+                                    model.predict_proba(X_val_final)[:, 1]
+                                )
+                            else:
+                                val_scores_list.append(
+                                    model.decision_function(X_val_final)
+                                )
+                        val_scores = np.mean(val_scores_list, axis=0)
                         threshold = 0.50
                     else:
-                        val_scores = model.decision_function(X_val_final)
-                        threshold = 0.0
+                        scaler = make_scaler(scaling)
+
+                        if scaler is None:
+                            X_train_final = X_train_imp
+                            X_val_final = X_val_imp
+                        else:
+                            X_train_final = scaler.fit_transform(X_train_imp)
+                            X_val_final = scaler.transform(X_val_imp)
+
+                        model = make_classifier(classifier_name)
+                        model.fit(X_train_final, y_train)
+
+                        # Use probabilities when available; otherwise use the
+                        # SVM decision function (native threshold = 0)
+                        if hasattr(model, "predict_proba"):
+                            val_scores = model.predict_proba(X_val_final)[:, 1]
+                            threshold = 0.50
+                        else:
+                            val_scores = model.decision_function(X_val_final)
+                            threshold = 0.0
 
                     val_predictions = (val_scores >= threshold).astype(int)
 
