@@ -27,7 +27,9 @@ training-fold data only. No outcomes are imputed.
 """
 
 from pathlib import Path
+import argparse
 import itertools
+import sys
 import warnings
 
 import numpy as np
@@ -47,6 +49,20 @@ from sklearn.model_selection import RepeatedStratifiedKFold
 from sklearn.metrics import roc_auc_score, f1_score
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from reporting_utils import (
+    build_table3_format,
+    dataframe_to_markdown,
+    format_classifier_label,
+    plot_condition_heatmaps,
+    plot_scaling_lines,
+    resolve_classifier_order,
+    summarize_condition_metric,
+)
 
 # CONFIG
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -259,133 +275,148 @@ def make_classifier(name):
     raise ValueError(f"Unknown classifier: {name}")
 
 
-# RUN EXPERIMENT 
+# RUN EXPERIMENT
+parser = argparse.ArgumentParser(description="Pima external validation and analysis.")
+parser.add_argument(
+    "--analysis-only",
+    action="store_true",
+    help="Skip model training and reuse existing results/pima_mar20_all_classifiers.csv.",
+)
+args, _ = parser.parse_known_args()
+
 cv = RepeatedStratifiedKFold(
     n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=SEED_CV
 )
 cv_splits = list(cv.split(X, y))
-results = []
 
-for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
-    X_train = X.iloc[train_idx].copy()
-    X_val = X.iloc[val_idx].copy()
-    y_train = y.iloc[train_idx].to_numpy()
-    y_val = y.iloc[val_idx].to_numpy()
+if args.analysis_only:
+    if not RESULTS_FILE.exists():
+        raise FileNotFoundError(f"Cannot find {RESULTS_FILE} for --analysis-only.")
+    results_df = pd.read_csv(RESULTS_FILE)
+    print(f"\nLoaded existing experiment results: {RESULTS_FILE}")
+else:
+    results = []
 
-    train_z, val_z = standardize_driver(X_train[MAR_DRIVER], X_val[MAR_DRIVER])
-    alpha = calibrate_intercept(train_z, MAR_BETA, TARGET_MISSING_RATE)
-    train_prob = expit(alpha + MAR_BETA * train_z.to_numpy())
-    val_prob = expit(alpha + MAR_BETA * val_z.to_numpy())
+    for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
+        X_train = X.iloc[train_idx].copy()
+        X_val = X.iloc[val_idx].copy()
+        y_train = y.iloc[train_idx].to_numpy()
+        y_val = y.iloc[val_idx].to_numpy()
 
-    for mask_number, mask_seed in enumerate(MASK_SEEDS, start=1):
-        train_seed = mask_seed + split_number * 1000
-        val_seed = train_seed + 100
-        train_mask = generate_mar_mask(
-            X_train.index, train_prob, MISSINGNESS_TARGETS, train_seed
-        )
-        val_mask = generate_mar_mask(
-            X_val.index, val_prob, MISSINGNESS_TARGETS, val_seed
-        )
-        X_train_mar = apply_missingness(X_train, train_mask)
-        X_val_mar = apply_missingness(X_val, val_mask)
-        if X_train_mar[MAR_DRIVER].isna().any() or X_val_mar[MAR_DRIVER].isna().any():
-            raise AssertionError("MAR driver must remain observed.")
-        unit_id = f"split_{split_number}_mask_{mask_number}"
+        train_z, val_z = standardize_driver(X_train[MAR_DRIVER], X_val[MAR_DRIVER])
+        alpha = calibrate_intercept(train_z, MAR_BETA, TARGET_MISSING_RATE)
+        train_prob = expit(alpha + MAR_BETA * train_z.to_numpy())
+        val_prob = expit(alpha + MAR_BETA * val_z.to_numpy())
 
-        # Imputed matrices are reused across scaling/classifier conditions.
-        # For MICE, M completed datasets are generated once and analysed
-        # independently; predicted probabilities are pooled by averaging
-        # (Mertens et al., 2020) before AUC/F1 computation.
-        for imputation in IMPUTATIONS:
-            if imputation == "mice":
-                mice_imputers = make_mice_imputers(N_MICE_IMPUTATIONS)
-                X_train_imp_list = [
-                    imp.fit_transform(X_train_mar) for imp in mice_imputers
-                ]
-                X_val_imp_list = [imp.transform(X_val_mar) for imp in mice_imputers]
-                if not all(
-                    np.isfinite(X_train_imp_list[m]).all()
-                    and np.isfinite(X_val_imp_list[m]).all()
-                    for m in range(N_MICE_IMPUTATIONS)
-                ):
-                    raise ValueError(f"Non-finite imputed values: {unit_id}, mice")
-            else:
-                imputer = make_imputer(imputation)
-                X_train_imp = imputer.fit_transform(X_train_mar)
-                X_val_imp = imputer.transform(X_val_mar)
-                if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
-                    raise ValueError(f"Non-finite imputed values: {unit_id}, {imputation}")
+        for mask_number, mask_seed in enumerate(MASK_SEEDS, start=1):
+            train_seed = mask_seed + split_number * 1000
+            val_seed = train_seed + 100
+            train_mask = generate_mar_mask(
+                X_train.index, train_prob, MISSINGNESS_TARGETS, train_seed
+            )
+            val_mask = generate_mar_mask(
+                X_val.index, val_prob, MISSINGNESS_TARGETS, val_seed
+            )
+            X_train_mar = apply_missingness(X_train, train_mask)
+            X_val_mar = apply_missingness(X_val, val_mask)
+            if X_train_mar[MAR_DRIVER].isna().any() or X_val_mar[MAR_DRIVER].isna().any():
+                raise AssertionError("MAR driver must remain observed.")
+            unit_id = f"split_{split_number}_mask_{mask_number}"
 
-            for scaling in SCALINGS:
-                for classifier_name in CLASSIFIERS:
-                    if imputation == "mice":
-                        prob_list = []
-                        for m in range(N_MICE_IMPUTATIONS):
+            # Imputed matrices are reused across scaling/classifier conditions.
+            # For MICE, M completed datasets are generated once and analysed
+            # independently; predicted probabilities are pooled by averaging
+            # (Mertens et al., 2020) before AUC/F1 computation.
+            for imputation in IMPUTATIONS:
+                if imputation == "mice":
+                    mice_imputers = make_mice_imputers(N_MICE_IMPUTATIONS)
+                    X_train_imp_list = [
+                        imp.fit_transform(X_train_mar) for imp in mice_imputers
+                    ]
+                    X_val_imp_list = [imp.transform(X_val_mar) for imp in mice_imputers]
+                    if not all(
+                        np.isfinite(X_train_imp_list[m]).all()
+                        and np.isfinite(X_val_imp_list[m]).all()
+                        for m in range(N_MICE_IMPUTATIONS)
+                    ):
+                        raise ValueError(f"Non-finite imputed values: {unit_id}, mice")
+                else:
+                    imputer = make_imputer(imputation)
+                    X_train_imp = imputer.fit_transform(X_train_mar)
+                    X_val_imp = imputer.transform(X_val_mar)
+                    if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
+                        raise ValueError(f"Non-finite imputed values: {unit_id}, {imputation}")
+
+                for scaling in SCALINGS:
+                    for classifier_name in CLASSIFIERS:
+                        if imputation == "mice":
+                            prob_list = []
+                            for m in range(N_MICE_IMPUTATIONS):
+                                scaler = make_scaler(scaling)
+                                if scaler is None:
+                                    X_train_final = X_train_imp_list[m]
+                                    X_val_final = X_val_imp_list[m]
+                                else:
+                                    X_train_final = scaler.fit_transform(X_train_imp_list[m])
+                                    X_val_final = scaler.transform(X_val_imp_list[m])
+                                model = make_classifier(classifier_name)
+                                model.fit(X_train_final, y_train)
+                                if hasattr(model, "predict_proba"):
+                                    prob_list.append(model.predict_proba(X_val_final)[:, 1])
+                                    uses_probability = True
+                                else:
+                                    prob_list.append(model.decision_function(X_val_final))
+                                    uses_probability = False
+                            probabilities = np.mean(prob_list, axis=0)
+                            threshold = 0.50 if uses_probability else 0.0
+                        else:
                             scaler = make_scaler(scaling)
                             if scaler is None:
-                                X_train_final = X_train_imp_list[m]
-                                X_val_final = X_val_imp_list[m]
+                                X_train_final, X_val_final = X_train_imp, X_val_imp
                             else:
-                                X_train_final = scaler.fit_transform(X_train_imp_list[m])
-                                X_val_final = scaler.transform(X_val_imp_list[m])
+                                X_train_final = scaler.fit_transform(X_train_imp)
+                                X_val_final = scaler.transform(X_val_imp)
                             model = make_classifier(classifier_name)
                             model.fit(X_train_final, y_train)
                             if hasattr(model, "predict_proba"):
-                                prob_list.append(model.predict_proba(X_val_final)[:, 1])
-                                uses_probability = True
+                                probabilities = model.predict_proba(X_val_final)[:, 1]
+                                threshold = 0.50
                             else:
-                                prob_list.append(model.decision_function(X_val_final))
-                                uses_probability = False
-                        probabilities = np.mean(prob_list, axis=0)
-                        threshold = 0.50 if uses_probability else 0.0
-                    else:
-                        scaler = make_scaler(scaling)
-                        if scaler is None:
-                            X_train_final, X_val_final = X_train_imp, X_val_imp
-                        else:
-                            X_train_final = scaler.fit_transform(X_train_imp)
-                            X_val_final = scaler.transform(X_val_imp)
-                        model = make_classifier(classifier_name)
-                        model.fit(X_train_final, y_train)
-                        if hasattr(model, "predict_proba"):
-                            probabilities = model.predict_proba(X_val_final)[:, 1]
-                            threshold = 0.50
-                        else:
-                            probabilities = model.decision_function(X_val_final)
-                            threshold = 0.0
-                    predictions = (probabilities >= threshold).astype(int)
-                    results.append(
-                        {
-                            "dataset": "Pima Indians Diabetes",
-                            "missing_rate_target": TARGET_MISSING_RATE,
-                            "split": split_number,
-                            "repeat": (split_number - 1) // N_SPLITS + 1,
-                            "fold": (split_number - 1) % N_SPLITS + 1,
-                            "mask_id": mask_number,
-                            "mask_seed": mask_seed,
-                            "unit_id": unit_id,
-                            "imputation": imputation,
-                            "scaling": scaling,
-                            "classifier": classifier_name,
-                            "auc": roc_auc_score(y_val, probabilities),
-                            "f1": f1_score(y_val, predictions, zero_division=0),
-                            "train_simulated_missing_rate": float(
-                                train_mask.to_numpy().mean()
-                            ),
-                            "val_simulated_missing_rate": float(
-                                val_mask.to_numpy().mean()
-                            ),
-                            "train_existing_missing_cells": int(
-                                X_train.isna().sum().sum()
-                            ),
-                            "val_existing_missing_cells": int(X_val.isna().sum().sum()),
-                            "mar_driver": MAR_DRIVER,
-                            "mar_beta": MAR_BETA,
-                        }
-                    )
-    print(f"Completed split {split_number}/{len(cv_splits)}")
+                                probabilities = model.decision_function(X_val_final)
+                                threshold = 0.0
+                        predictions = (probabilities >= threshold).astype(int)
+                        results.append(
+                            {
+                                "dataset": "Pima Indians Diabetes",
+                                "missing_rate_target": TARGET_MISSING_RATE,
+                                "split": split_number,
+                                "repeat": (split_number - 1) // N_SPLITS + 1,
+                                "fold": (split_number - 1) % N_SPLITS + 1,
+                                "mask_id": mask_number,
+                                "mask_seed": mask_seed,
+                                "unit_id": unit_id,
+                                "imputation": imputation,
+                                "scaling": scaling,
+                                "classifier": classifier_name,
+                                "auc": roc_auc_score(y_val, probabilities),
+                                "f1": f1_score(y_val, predictions, zero_division=0),
+                                "train_simulated_missing_rate": float(
+                                    train_mask.to_numpy().mean()
+                                ),
+                                "val_simulated_missing_rate": float(
+                                    val_mask.to_numpy().mean()
+                                ),
+                                "train_existing_missing_cells": int(
+                                    X_train.isna().sum().sum()
+                                ),
+                                "val_existing_missing_cells": int(X_val.isna().sum().sum()),
+                                "mar_driver": MAR_DRIVER,
+                                "mar_beta": MAR_BETA,
+                            }
+                        )
+        print(f"Completed split {split_number}/{len(cv_splits)}")
 
-results_df = pd.DataFrame(results)
+    results_df = pd.DataFrame(results)
 expected_rows = (
     len(cv_splits)
     * len(MASK_SEEDS)
@@ -409,8 +440,9 @@ if not counts.eq(27).all():
     raise AssertionError(
         "Every split-mask unit must contain all 27 factor combinations."
     )
-results_df.to_csv(RESULTS_FILE, index=False)
-print(f"\nExperiment saved: {RESULTS_FILE}")
+if not args.analysis_only:
+    results_df.to_csv(RESULTS_FILE, index=False)
+    print(f"\nExperiment saved: {RESULTS_FILE}")
 print(
     f"Rows: {len(results_df)}; units: {results_df['unit_id'].nunique()}; splits: {len(cv_splits)}"
 )
@@ -533,13 +565,30 @@ pd.DataFrame(
     }
 ).to_csv(ANALYSIS_DIR / "factorial_coefficients.csv", index=False)
 
-cell_summary = (
-    df.groupby(FACTORS, observed=True)["auc"]
-    .agg(mean_auc="mean", sd_auc="std", median_auc="median", n="size")
-    .reset_index()
-    .sort_values("mean_auc", ascending=False)
-)
+cell_summary = summarize_condition_metric(df, metric="auc", factors=FACTORS)
 cell_summary.to_csv(ANALYSIS_DIR / "auc_condition_summary.csv", index=False)
+
+table3_pima = build_table3_format(cell_summary, metric="auc")
+table3_pima.to_csv(ANALYSIS_DIR / "table3_pima_auc_by_condition.csv", index=False)
+(ANALYSIS_DIR / "table3_pima_auc_by_condition.md").write_text(
+    "# Table 3 (Pima): Mean (SD) ROC-AUC by Condition\n\n"
+    + dataframe_to_markdown(table3_pima)
+    + "\n",
+    encoding="utf-8",
+)
+
+if "f1" in df.columns:
+    supp_dir = RESULTS_DIR / "supplementary_f1_tables"
+    supp_dir.mkdir(parents=True, exist_ok=True)
+    f1_summary_pima = summarize_condition_metric(df, metric="f1", factors=FACTORS)
+    table_s2 = build_table3_format(f1_summary_pima, metric="f1")
+    table_s2.to_csv(supp_dir / "table_s2_pima_f1_by_condition.csv", index=False)
+    (supp_dir / "table_s2_pima_f1_by_condition.md").write_text(
+        "# Supplementary Table S2 (Pima): Mean (SD) F1-Score by Condition\n\n"
+        + dataframe_to_markdown(table_s2)
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def contrast_table(data, factor, extra_grouping=None):
@@ -628,75 +677,26 @@ pd.DataFrame(
 ).to_csv(ANALYSIS_DIR / "robustness_by_mask_seed.csv", index=False)
 
 # ------------------------------ PLOTS ----------------------------------
-classifiers = sorted(df["classifier"].unique())
-scaling_order = ["none", "robust", "standard"]
-imputation_order = ["mean", "median", "mice"]
-fig, axes = plt.subplots(
-    1, len(classifiers), figsize=(5.2 * len(classifiers), 4.5), sharey=True
+plot_scaling_lines(
+    df,
+    out_path=PLOT_DIR / "auc_scaling_classifier_imputation.png",
+    title="Pima: ROC-AUC by scaling, classifier and imputation",
+    ylabel="ROC-AUC (mean ± SD)",
 )
-for ax, clf in zip(axes, classifiers):
-    sub = df[df["classifier"] == clf]
-    for imp in imputation_order:
-        means = (
-            sub[sub["imputation"] == imp]
-            .groupby("scaling", observed=True)["auc"]
-            .agg(["mean", "std"])
-            .reindex(scaling_order)
-        )
-        ax.errorbar(
-            np.arange(len(scaling_order)),
-            means["mean"],
-            yerr=means["std"],
-            marker="o",
-            capsize=3,
-            label=imp,
-        )
-    ax.set_title(clf.replace("_", " "))
-    ax.set_xticks(np.arange(len(scaling_order)), scaling_order, rotation=20)
-    ax.set_xlabel("Scaling")
-    ax.grid(axis="y", alpha=0.25)
-axes[0].set_ylabel("ROC-AUC (mean ± SD)")
-axes[-1].legend(title="Imputation", bbox_to_anchor=(1.02, 1), loc="upper left")
-fig.suptitle("Pima: ROC-AUC by scaling, classifier and imputation")
-fig.tight_layout()
-fig.savefig(
-    PLOT_DIR / "auc_scaling_classifier_imputation.png", dpi=200, bbox_inches="tight"
-)
-plt.close(fig)
 
-fig, axes = plt.subplots(
-    1, len(classifiers), figsize=(5.2 * len(classifiers), 4.8), sharey=True
+# Fig. 6: 3x3 heatmap of cell means per classifier from shared summary.
+plot_condition_heatmaps(
+    cell_summary,
+    out_path=PLOT_DIR / "auc_condition_heatmaps.png",
+    title="Pima: mean ROC-AUC across matched evaluation units",
+    metric="auc",
 )
-vmin, vmax = (
-    float(cell_summary["mean_auc"].min()),
-    float(cell_summary["mean_auc"].max()),
-)
-for ax, clf in zip(axes, classifiers):
-    sub = cell_summary[cell_summary["classifier"] == clf]
-    matrix = sub.pivot(
-        index="imputation", columns="scaling", values="mean_auc"
-    ).reindex(index=imputation_order, columns=scaling_order)
-    im = ax.imshow(matrix.values, aspect="auto", vmin=vmin, vmax=vmax)
-    ax.set_title(clf.replace("_", " "))
-    ax.set_xticks(range(len(scaling_order)), scaling_order, rotation=25)
-    ax.set_yticks(range(len(imputation_order)), imputation_order)
-    for i in range(matrix.shape[0]):
-        for j in range(matrix.shape[1]):
-            ax.text(
-                j, i, f"{matrix.iloc[i, j]:.4f}", ha="center", va="center", fontsize=9
-            )
-    ax.set_xlabel("Scaling")
-axes[0].set_ylabel("Imputation")
-fig.colorbar(im, ax=axes, label="Mean ROC-AUC", shrink=0.8)
-fig.suptitle("Pima: mean ROC-AUC across matched evaluation units")
-fig.tight_layout()
-fig.savefig(PLOT_DIR / "auc_condition_heatmaps.png", dpi=200, bbox_inches="tight")
-plt.close(fig)
 
+classifiers = resolve_classifier_order(df["classifier"].unique())
 fig, ax = plt.subplots(figsize=(8, 5))
 ax.boxplot(
     [df.loc[df["classifier"] == c, "auc"].to_numpy() for c in classifiers],
-    tick_labels=[c.replace("_", " ") for c in classifiers],
+    tick_labels=[format_classifier_label(c) for c in classifiers],
     showfliers=False,
 )
 ax.set_ylabel("ROC-AUC")

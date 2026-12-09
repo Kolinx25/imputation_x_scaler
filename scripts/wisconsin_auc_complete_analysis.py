@@ -30,6 +30,7 @@ Notes:
 
 from pathlib import Path
 import itertools
+import sys
 
 import numpy as np
 import pandas as pd
@@ -38,6 +39,20 @@ import patsy
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
 from scipy.stats import t as t_dist
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from reporting_utils import (
+    build_table3_format,
+    dataframe_to_markdown,
+    format_classifier_label,
+    plot_condition_heatmaps,
+    plot_scaling_lines,
+    resolve_classifier_order,
+    summarize_condition_metric,
+)
 
 # ---------------------------- Configuration ----------------------------
 
@@ -233,13 +248,30 @@ coef = pd.DataFrame({
 })
 coef.to_csv(OUT / "factorial_coefficients.csv", index=False)
 
-cell_summary = (
-    df.groupby(FACTORS, observed=True)["auc"]
-      .agg(mean_auc="mean", sd_auc="std", median_auc="median", n="size")
-      .reset_index()
-      .sort_values("mean_auc", ascending=False)
-)
+cell_summary = summarize_condition_metric(df, metric="auc", factors=FACTORS)
 cell_summary.to_csv(OUT / "auc_condition_summary.csv", index=False)
+
+table3_wbcd = build_table3_format(cell_summary, metric="auc")
+table3_wbcd.to_csv(OUT / "table3_wbcd_auc_by_condition.csv", index=False)
+(OUT / "table3_wbcd_auc_by_condition.md").write_text(
+    "# Table 3 (WBCD): Mean (SD) ROC-AUC by Condition\n\n"
+    + dataframe_to_markdown(table3_wbcd)
+    + "\n",
+    encoding="utf-8",
+)
+
+if "f1" in df.columns:
+    supp_dir = PROJECT_ROOT / "results" / "supplementary_f1_tables"
+    supp_dir.mkdir(parents=True, exist_ok=True)
+    f1_summary_wbcd = summarize_condition_metric(df, metric="f1", factors=FACTORS)
+    table_s1 = build_table3_format(f1_summary_wbcd, metric="f1")
+    table_s1.to_csv(supp_dir / "table_s1_wbcd_f1_by_condition.csv", index=False)
+    (supp_dir / "table_s1_wbcd_f1_by_condition.md").write_text(
+        "# Supplementary Table S1 (WBCD): Mean (SD) F1-Score by Condition\n\n"
+        + dataframe_to_markdown(table_s1)
+        + "\n",
+        encoding="utf-8",
+    )
 
 print("\nSTEP 1: Joint factorial tests (wild cluster bootstrap)")
 print(wcb_table.to_string(index=False))
@@ -342,76 +374,30 @@ print(paired_scaling.to_string(index=False))
 #  Step 3: plots 
 
 # Plot 1: mean AUC by scaling, separate panel per classifier, line per imputation.
-classifiers = sorted(df["classifier"].unique())
-fig, axes = plt.subplots(1, len(classifiers), figsize=(5.2 * len(classifiers), 4.5),
-                         sharey=True)
-if len(classifiers) == 1:
-    axes = [axes]
+plot_scaling_lines(
+    df,
+    out_path=PLOT_DIR / "auc_scaling_classifier_imputation.png",
+    title="ROC-AUC by scaling, classifier, and imputation",
+    ylabel="ROC-AUC (mean ± SD across evaluations)",
+)
 
-scaling_order = [x for x in ["none", "robust", "standard"] if x in set(df["scaling"])]
-imputation_order = [x for x in ["mean", "median", "mice"] if x in set(df["imputation"])]
-
-for ax, clf in zip(axes, classifiers):
-    sub = df[df["classifier"] == clf]
-    for imp in imputation_order:
-        means = (
-            sub[sub["imputation"] == imp]
-            .groupby("scaling", observed=True)["auc"]
-            .agg(["mean", "std"])
-            .reindex(scaling_order)
-        )
-        ax.errorbar(
-            np.arange(len(scaling_order)),
-            means["mean"],
-            yerr=means["std"],
-            marker="o",
-            capsize=3,
-            label=imp
-        )
-    ax.set_title(clf.replace("_", " "))
-    ax.set_xticks(np.arange(len(scaling_order)), scaling_order, rotation=20)
-    ax.set_xlabel("Scaling")
-    ax.grid(axis="y", alpha=0.25)
-axes[0].set_ylabel("ROC-AUC (mean ± SD across evaluations)")
-axes[-1].legend(title="Imputation", bbox_to_anchor=(1.02, 1), loc="upper left")
-fig.suptitle("ROC-AUC by scaling, classifier, and imputation")
-fig.tight_layout()
-fig.savefig(PLOT_DIR / "auc_scaling_classifier_imputation.png", dpi=200, bbox_inches="tight")
-plt.close(fig)
-
-# Plot 2: 3x3 heatmap of cell means per classifier.
-fig, axes = plt.subplots(1, len(classifiers), figsize=(5.2 * len(classifiers), 4.8),
-                         sharey=True)
-if len(classifiers) == 1:
-    axes = [axes]
-all_means = cell_summary["mean_auc"]
-vmin, vmax = float(all_means.min()), float(all_means.max())
-
-for ax, clf in zip(axes, classifiers):
-    sub = cell_summary[cell_summary["classifier"] == clf]
-    matrix = (
-        sub.pivot(index="imputation", columns="scaling", values="mean_auc")
-           .reindex(index=imputation_order, columns=scaling_order)
-    )
-    im = ax.imshow(matrix.values, aspect="auto", vmin=vmin, vmax=vmax)
-    ax.set_title(clf.replace("_", " "))
-    ax.set_xticks(range(len(scaling_order)), scaling_order, rotation=25)
-    ax.set_yticks(range(len(imputation_order)), imputation_order)
-    for i in range(matrix.shape[0]):
-        for j in range(matrix.shape[1]):
-            ax.text(j, i, f"{matrix.iloc[i, j]:.4f}", ha="center", va="center", fontsize=9)
-    ax.set_xlabel("Scaling")
-axes[0].set_ylabel("Imputation")
-fig.colorbar(im, ax=axes, label="Mean ROC-AUC", shrink=0.8)
-fig.suptitle("Mean ROC-AUC across all matched evaluation units")
-fig.tight_layout()
-fig.savefig(PLOT_DIR / "auc_condition_heatmaps.png", dpi=200, bbox_inches="tight")
-plt.close(fig)
+# Plot 2 (Fig. 4): 3x3 heatmap of cell means per classifier from shared summary.
+plot_condition_heatmaps(
+    cell_summary,
+    out_path=PLOT_DIR / "auc_condition_heatmaps.png",
+    title="Mean ROC-AUC across all matched evaluation units",
+    metric="auc",
+)
 
 # Plot 3: distribution of AUC across all condition evaluations by classifier.
+classifiers = resolve_classifier_order(df["classifier"].unique())
 fig, ax = plt.subplots(figsize=(8, 5))
 box_data = [df.loc[df["classifier"] == c, "auc"].to_numpy() for c in classifiers]
-ax.boxplot(box_data, tick_labels=[c.replace("_", " ") for c in classifiers], showfliers=False)
+ax.boxplot(
+    box_data,
+    tick_labels=[format_classifier_label(c) for c in classifiers],
+    showfliers=False,
+)
 ax.set_ylabel("ROC-AUC")
 ax.set_title("ROC-AUC distributions by classifier (all conditions)")
 ax.grid(axis="y", alpha=0.25)

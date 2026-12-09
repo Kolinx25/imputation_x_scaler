@@ -4,7 +4,7 @@ Dep. Variable:                    auc   R-squared:                       0.386
 Model:                            OLS   Adj. R-squared:                  0.378
 Method:                 Least Squares   F-statistic:                     115.7
 Date:                Wed, 09 Dec 2026   Prob (F-statistic):           1.94e-19
-Time:                        18:23:23   Log-Likelihood:                 6868.2
+Time:                        23:31:47   Log-Likelihood:                 6868.2
 No. Observations:                2025   AIC:                        -1.368e+04
 Df Residuals:                    1998   BIC:                        -1.353e+04
 Df Model:                          26                                         
