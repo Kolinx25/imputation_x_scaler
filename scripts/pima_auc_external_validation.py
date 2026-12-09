@@ -35,7 +35,8 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from scipy.optimize import brentq
 from scipy.special import expit
-from scipy.stats import ttest_1samp
+import patsy
+from scipy.stats import t as t_dist
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import SimpleImputer, IterativeImputer
 from sklearn.preprocessing import StandardScaler, RobustScaler
@@ -67,6 +68,11 @@ N_SPLITS = 5
 N_REPEATS = 5
 N_BOOT = 5000
 BOOT_SEED = 20261021
+WCR_B = 9999
+WCR_SEED = 20261021
+NB_RHO = 0.25  # n_test / n_train for 5-fold CV
+NB_DF = 25 - 1  # J - 1 splits
+T_975 = float(t_dist.ppf(0.975, NB_DF))
 N_MICE_IMPUTATIONS = 5
 
 IMPUTATIONS = ["mean", "median", "mice"]
@@ -409,9 +415,96 @@ print(
     f"Rows: {len(results_df)}; units: {results_df['unit_id'].nunique()}; splits: {len(cv_splits)}"
 )
 
-# STATISTICAL ANALYSIS 
+# STATISTICAL ANALYSIS
+
+
+def wild_cluster_bootstrap_f_table(
+    data: pd.DataFrame,
+    formula: str,
+    split_col: str = "split",
+    y_col: str = "auc",
+    B: int = WCR_B,
+    seed: int = WCR_SEED,
+) -> pd.DataFrame:
+    """
+    Restricted wild cluster bootstrap (Rademacher weights at split level) for
+    every main effect and interaction term in a sum-coded factorial OLS model.
+    Returns a table with OLS F-statistic, df, and WCR p-value per term.
+    """
+    y, X = patsy.dmatrices(formula, data, return_type="dataframe")
+    splits = data[split_col].to_numpy()
+    y_arr = y.iloc[:, 0].to_numpy(dtype=float)
+    X_arr = X.to_numpy(dtype=float)
+    n, p_full = X_arr.shape
+    design_info = X.design_info
+
+    P_full = np.linalg.pinv(X_arr)
+    resid_full = y_arr - X_arr @ (P_full @ y_arr)
+    ssr_full = float(np.sum(resid_full ** 2))
+    df_resid = n - p_full
+
+    unique_splits = np.unique(splits)
+    split_to_idx = {s: i for i, s in enumerate(unique_splits)}
+    split_idx = np.vectorize(split_to_idx.get)(splits)
+    G = len(unique_splits)
+
+    rng = np.random.default_rng(seed)
+    rows = []
+    terms = [t for t in design_info.term_name_slices if t != "Intercept"]
+
+    for term in terms:
+        cols = X.columns[design_info.term_name_slices[term]].tolist()
+        q = len(cols)
+        X_r = X.drop(columns=cols).to_numpy(dtype=float)
+        P_r = np.linalg.pinv(X_r)
+        beta_r = P_r @ y_arr
+        y_hat0 = X_r @ beta_r
+        e0 = y_arr - y_hat0
+        ssr_r = float(np.sum(e0 ** 2))
+        f_obs = max(ssr_r - ssr_full, 0.0) / q / (ssr_full / df_resid)
+
+        f_boot = np.empty(B)
+        for b in range(B):
+            w = rng.choice(np.array([-1.0, 1.0]), size=G)
+            w_row = w[split_idx]
+            y_star = y_hat0 + w_row * e0
+            ssr_full_b = float(np.sum((y_star - X_arr @ (P_full @ y_star)) ** 2))
+            ssr_r_b = float(np.sum((y_star - X_r @ (P_r @ y_star)) ** 2))
+            f_boot[b] = max(ssr_r_b - ssr_full_b, 0.0) / q / (ssr_full_b / df_resid)
+
+        p_wcb = float((1 + np.sum(f_boot >= f_obs)) / (B + 1))
+        rows.append({"term": term, "df": q, "f_stat": f_obs, "p_wcb": p_wcb})
+
+    return pd.DataFrame(rows)
+
+
+def nadeau_bengio_stats(differences: np.ndarray, rho: float = NB_RHO) -> dict | None:
+    """Nadeau & Bengio (2003) corrected resampled t-test for CV split differences."""
+    diffs = np.asarray(differences, dtype=float)
+    J = diffs.shape[0]
+    if J < 2:
+        return None
+    dbar = float(diffs.mean())
+    var = float(diffs.var(ddof=1))
+    se = float(np.sqrt((1.0 / J + rho) * var))
+    t_stat = dbar / se if se > 1e-12 else 0.0
+    df = J - 1
+    p_value = float(2 * t_dist.sf(abs(t_stat), df=df))
+    ci_lower = float(dbar - t_dist.ppf(0.975, df) * se)
+    ci_upper = float(dbar + t_dist.ppf(0.975, df) * se)
+    return {
+        "mean_auc_difference": dbar,
+        "se_nb": se,
+        "t_nb": t_stat,
+        "df": df,
+        "p_nb": p_value,
+        "ci95_lower_nb": ci_lower,
+        "ci95_upper_nb": ci_upper,
+    }
+
+
 df = results_df.copy()
-# Full factorial model, clustered by CV split. Treat inferential p-values as exploratory.
+# Full factorial model, clustered by CV split. Coefficient SEs remain exploratory.
 formula = "auc ~ C(classifier, Sum) * C(imputation, Sum) * C(scaling, Sum)"
 fit = smf.ols(formula, data=df).fit(
     cov_type="cluster", cov_kwds={"groups": df["split"], "use_correction": True}
@@ -419,10 +512,15 @@ fit = smf.ols(formula, data=df).fit(
 (ANALYSIS_DIR / "factorial_model_summary.txt").write_text(
     fit.summary().as_text(), encoding="utf-8"
 )
-wald = fit.wald_test_terms(skip_single=False)
-wald_table = wald.table.copy()
-wald_table.index.name = "term"
-wald_table.reset_index().to_csv(ANALYSIS_DIR / "factorial_wald_tests.csv", index=False)
+
+# Wild cluster bootstrap joint tests (Reviewer 2 small-sample correction).
+wcb_table = wild_cluster_bootstrap_f_table(df, formula, B=WCR_B, seed=WCR_SEED)
+old_wald = fit.wald_test_terms(skip_single=False)
+old_p = old_wald.table["pvalue"].to_dict()
+wcb_table["p_crv1"] = wcb_table["term"].map(old_p)
+wcb_table = wcb_table[["term", "df", "f_stat", "p_wcb", "p_crv1"]]
+wcb_table.to_csv(ANALYSIS_DIR / "factorial_wald_tests.csv", index=False)
+
 ci = fit.conf_int()
 pd.DataFrame(
     {
@@ -443,10 +541,12 @@ cell_summary = (
 )
 cell_summary.to_csv(ANALYSIS_DIR / "auc_condition_summary.csv", index=False)
 
-rng = np.random.default_rng(BOOT_SEED)
-
 
 def contrast_table(data, factor, extra_grouping=None):
+    """
+    Pairwise level contrasts, matched within unit, with Nadeau & Bengio (2003)
+    corrected resampled t-test inference. Positive differences favour level_a.
+    """
     extra_grouping = list(extra_grouping or [])
     group_cols = ["split", "unit_id"] + extra_grouping + [factor]
     means = data.groupby(group_cols, observed=True)["auc"].mean().reset_index()
@@ -470,31 +570,22 @@ def contrast_table(data, factor, extra_grouping=None):
             split_diffs = g.groupby("split")["difference"].mean().dropna().to_numpy()
             if len(split_diffs) < 2:
                 continue
-            boot = np.array(
-                [
-                    rng.choice(split_diffs, size=len(split_diffs), replace=True).mean()
-                    for _ in range(N_BOOT)
-                ]
-            )
-            test = ttest_1samp(split_diffs, popmean=0.0)
+            nb = nadeau_bengio_stats(split_diffs)
+            if nb is None:
+                continue
             row = {
                 "factor": factor,
                 "level_a": a,
                 "level_b": b,
                 "contrast": f"{a} - {b}",
-                "mean_auc_difference": float(split_diffs.mean()),
-                "ci95_lower_cluster_bootstrap": float(np.quantile(boot, 0.025)),
-                "ci95_upper_cluster_bootstrap": float(np.quantile(boot, 0.975)),
                 "n_splits": int(len(split_diffs)),
-                "exploratory_t_p": float(test.pvalue),
+                **nb,
             }
             row.update(dict(zip(extra_grouping, group_key)))
             output.append(row)
     out = pd.DataFrame(output)
     if not out.empty:
-        out["holm_p_within_output_table"] = multipletests(
-            out["exploratory_t_p"], method="holm"
-        )[1]
+        out["holm_p_nb"] = multipletests(out["p_nb"], method="holm")[1]
     return out
 
 
@@ -623,5 +714,8 @@ print("Paired comparisons:", ANALYSIS_DIR / "paired_main_effects.csv")
 print("Condition summary:\n", cell_summary.head(10).round(4).to_string(index=False))
 print("Plots:", PLOT_DIR)
 print(
-    "\nInterpretation note: CV splits overlap, and there are only 25 split clusters. Treat p-values and split-bootstrap intervals as exploratory, not definitive. Pima also has pre-existing zero-coded missing measurements, handled under the explicit policy above; compare cross-dataset effect patterns, not raw AUC levels alone."
+    "\nInterpretation note: CV splits overlap, and there are only 25 split clusters. "
+    "Joint factorial tests use a restricted wild cluster bootstrap (Rademacher weights, B=9999, seed=20261021). "
+    "Paired contrasts use the Nadeau & Bengio (2003) corrected resampled t-test (rho=0.25, df=24). "
+    "P-values remain supportive, not definitive. Pima also has pre-existing zero-coded missing measurements, handled under the explicit policy above; compare cross-dataset effect patterns, not raw AUC levels alone."
 )

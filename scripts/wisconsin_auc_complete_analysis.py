@@ -19,24 +19,25 @@ Outputs:
 
 Notes:
 - Uses the existing model evaluation results; does not rerun model training.
-- Cluster-robust model SEs are clustered by split, but 25 splits and overlapping
-  CV training sets limit how definitive the inferential p-values can be.
-- Bootstrap intervals resample split clusters. They are useful exploratory
-  uncertainty summaries, not a complete correction for dependence across CV splits.
+- Joint factorial tests use a restricted wild cluster bootstrap (WCR) with
+  Rademacher weights at the split level because the 27-parameter OLS model is
+  estimated with only G=25 split clusters (CRV1 covariance is rank-deficient).
+- Paired contrasts use the Nadeau & Bengio (2003) corrected resampled t-test,
+  which accounts for overlap between training sets across CV splits.
 - Repeat number is inferred from split order: splits 1-5 = repeat 1, 6-10 = repeat 2,
   ..., 21-25 = repeat 5. This assumes the experiment saved splits in that order.
 """
 
 from pathlib import Path
 import itertools
-import warnings
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import patsy
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
-from scipy.stats import ttest_1samp
+from scipy.stats import t as t_dist
 
 # ---------------------------- Configuration ----------------------------
 
@@ -47,6 +48,13 @@ PLOT_DIR = OUT / "plots"
 N_BOOT = 5000
 BOOT_SEED = 20261021
 N_FOLDS = 5
+
+# Small-sample / overlapping-CV corrections
+WCR_B = 9999
+WCR_SEED = 20261021
+NB_RHO = 0.25  # n_test / n_train for 5-fold CV
+NB_DF = 25 - 1  # J - 1, where J = number of CV splits
+T_975 = float(t_dist.ppf(0.975, NB_DF))
 
 FACTORS = ["classifier", "imputation", "scaling"]
 RNG = np.random.default_rng(BOOT_SEED)
@@ -97,7 +105,97 @@ print(f"Rows: {len(df)} | units: {df['unit_id'].nunique()} | splits: {df['split'
 print(f"Factor combinations per unit: {expected_conditions}")
 print("Levels:", {c: sorted(df[c].astype(str).unique()) for c in FACTORS})
 
-#  Step 1: factorial AUC analysis 
+# ---------------------------- Correction helpers ----------------------------
+
+
+def wild_cluster_bootstrap_f_table(
+    data: pd.DataFrame,
+    formula: str,
+    split_col: str = "split",
+    y_col: str = "auc",
+    B: int = WCR_B,
+    seed: int = WCR_SEED,
+) -> pd.DataFrame:
+    """
+    Restricted wild cluster bootstrap (Rademacher weights at split level) for
+    every main effect and interaction term in a sum-coded factorial OLS model.
+    Returns a table with OLS F-statistic, df, and WCR p-value per term.
+    """
+    y, X = patsy.dmatrices(formula, data, return_type="dataframe")
+    splits = data[split_col].to_numpy()
+    y_arr = y.iloc[:, 0].to_numpy(dtype=float)
+    X_arr = X.to_numpy(dtype=float)
+    n, p_full = X_arr.shape
+    design_info = X.design_info
+
+    P_full = np.linalg.pinv(X_arr)
+    resid_full = y_arr - X_arr @ (P_full @ y_arr)
+    ssr_full = float(np.sum(resid_full ** 2))
+    df_resid = n - p_full
+
+    unique_splits = np.unique(splits)
+    split_to_idx = {s: i for i, s in enumerate(unique_splits)}
+    split_idx = np.vectorize(split_to_idx.get)(splits)
+    G = len(unique_splits)
+
+    rng = np.random.default_rng(seed)
+    rows = []
+    terms = [t for t in design_info.term_name_slices if t != "Intercept"]
+
+    for term in terms:
+        cols = X.columns[design_info.term_name_slices[term]].tolist()
+        q = len(cols)
+        X_r = X.drop(columns=cols).to_numpy(dtype=float)
+        P_r = np.linalg.pinv(X_r)
+        beta_r = P_r @ y_arr
+        y_hat0 = X_r @ beta_r
+        e0 = y_arr - y_hat0
+        ssr_r = float(np.sum(e0 ** 2))
+        f_obs = max(ssr_r - ssr_full, 0.0) / q / (ssr_full / df_resid)
+
+        f_boot = np.empty(B)
+        for b in range(B):
+            w = rng.choice(np.array([-1.0, 1.0]), size=G)
+            w_row = w[split_idx]
+            y_star = y_hat0 + w_row * e0
+            resid_full_b = y_star - X_arr @ (P_full @ y_star)
+            ssr_full_b = float(np.sum(resid_full_b ** 2))
+            resid_r_b = y_star - X_r @ (P_r @ y_star)
+            ssr_r_b = float(np.sum(resid_r_b ** 2))
+            f_boot[b] = max(ssr_r_b - ssr_full_b, 0.0) / q / (ssr_full_b / df_resid)
+
+        p_wcb = float((1 + np.sum(f_boot >= f_obs)) / (B + 1))
+        rows.append({"term": term, "df": q, "f_stat": f_obs, "p_wcb": p_wcb})
+
+    return pd.DataFrame(rows)
+
+
+def nadeau_bengio_stats(differences: np.ndarray, rho: float = NB_RHO) -> dict | None:
+    """Nadeau & Bengio (2003) corrected resampled t-test for CV split differences."""
+    diffs = np.asarray(differences, dtype=float)
+    J = diffs.shape[0]
+    if J < 2:
+        return None
+    dbar = float(diffs.mean())
+    var = float(diffs.var(ddof=1))
+    se = float(np.sqrt((1.0 / J + rho) * var))
+    t_stat = dbar / se if se > 1e-12 else 0.0
+    df = J - 1
+    p_value = float(2 * t_dist.sf(abs(t_stat), df=df))
+    ci_lower = float(dbar - t_dist.ppf(0.975, df) * se)
+    ci_upper = float(dbar + t_dist.ppf(0.975, df) * se)
+    return {
+        "mean_auc_difference": dbar,
+        "se_nb": se,
+        "t_nb": t_stat,
+        "df": df,
+        "p_nb": p_value,
+        "ci95_lower_nb": ci_lower,
+        "ci95_upper_nb": ci_upper,
+    }
+
+
+#  Step 1: factorial AUC analysis
 
 # Full factorial OLS with sum coding; cluster-robust covariance by split.
 formula = (
@@ -114,12 +212,15 @@ fit = smf.ols(formula, data=df).fit(
     fit.summary().as_text(), encoding="utf-8"
 )
 
-# Joint Wald tests for main effects and interactions.
-wald = fit.wald_test_terms(skip_single=False)
-wald_table = wald.table.copy()
-wald_table.index.name = "term"
-wald_table = wald_table.reset_index()
-wald_table.to_csv(OUT / "factorial_wald_tests.csv", index=False)
+# Wild cluster bootstrap joint tests (Reviewer 2 small-sample correction).
+wcb_table = wild_cluster_bootstrap_f_table(df, formula, B=WCR_B, seed=WCR_SEED)
+
+# Retain the original CRV1 p-values only as a reference comparison.
+old_wald = fit.wald_test_terms(skip_single=False)
+old_p = old_wald.table["pvalue"].to_dict()
+wcb_table["p_crv1"] = wcb_table["term"].map(old_p)
+wcb_table = wcb_table[["term", "df", "f_stat", "p_wcb", "p_crv1"]]
+wcb_table.to_csv(OUT / "factorial_wald_tests.csv", index=False)
 
 coef_ci = fit.conf_int()
 coef = pd.DataFrame({
@@ -140,8 +241,8 @@ cell_summary = (
 )
 cell_summary.to_csv(OUT / "auc_condition_summary.csv", index=False)
 
-print("\nSTEP 1: Joint factorial tests (clustered by split; exploratory)")
-print(wald_table.to_string(index=False))
+print("\nSTEP 1: Joint factorial tests (wild cluster bootstrap)")
+print(wcb_table.to_string(index=False))
 print("\nTop AUC condition means:")
 print(cell_summary.head(10).to_string(index=False))
 
@@ -160,10 +261,13 @@ def unit_level_means(data, factor, extra_grouping=None):
             .reset_index()
     )
 
-def contrast_table(data, factor, extra_grouping=None, n_boot=N_BOOT):
+def contrast_table(data, factor, extra_grouping=None):
     """
-    Pairwise level contrasts, matched within unit. Split is the resampling cluster.
-    Estimate = mean(AUC level_a - AUC level_b); positive favours level_a.
+    Pairwise level contrasts, matched within unit.
+
+    Inference uses the Nadeau & Bengio (2003) corrected resampled t-test to
+    account for overlap between CV training sets. Positive differences favour
+    level_a.
     """
     extra_grouping = list(extra_grouping or [])
     means = unit_level_means(data, factor, extra_grouping)
@@ -192,33 +296,24 @@ def contrast_table(data, factor, extra_grouping=None, n_boot=N_BOOT):
             if len(vals) < 2:
                 continue
 
-            estimate = float(vals.mean())
-            boot = np.empty(n_boot)
-            for i in range(n_boot):
-                boot[i] = RNG.choice(vals, size=len(vals), replace=True).mean()
-            low, high = np.quantile(boot, [0.025, 0.975])
-            test = ttest_1samp(vals, popmean=0.0)
+            nb = nadeau_bengio_stats(vals)
+            if nb is None:
+                continue
 
             row = {
                 "factor": factor,
                 "level_a": a,
                 "level_b": b,
                 "contrast": f"{a} - {b}",
-                "mean_auc_difference": estimate,
-                "ci95_lower_cluster_bootstrap": float(low),
-                "ci95_upper_cluster_bootstrap": float(high),
                 "n_splits": int(len(vals)),
-                "exploratory_t_p": float(test.pvalue),
+                **nb,
             }
             row.update(dict(zip(extra_grouping, group_key)))
             outputs.append(row)
 
     result = pd.DataFrame(outputs)
     if not result.empty:
-        # Holm correction is reported as a secondary guard against multiplicity.
-        result["holm_p_within_output_table"] = multipletests(
-            result["exploratory_t_p"], method="holm"
-        )[1]
+        result["holm_p_nb"] = multipletests(result["p_nb"], method="holm")[1]
     return result
 
 paired_main = pd.concat(
@@ -332,13 +427,13 @@ if not paired_scaling.empty:
     fig, ax = plt.subplots(figsize=(9, max(4.5, 0.45 * len(p))))
     y = np.arange(len(p))
     x = p["mean_auc_difference"].to_numpy()
-    low = x - p["ci95_lower_cluster_bootstrap"].to_numpy()
-    high = p["ci95_upper_cluster_bootstrap"].to_numpy() - x
+    low = x - p["ci95_lower_nb"].to_numpy()
+    high = p["ci95_upper_nb"].to_numpy() - x
     ax.errorbar(x, y, xerr=np.vstack([low, high]), fmt="o", capsize=3)
     ax.axvline(0, linestyle="--", linewidth=1)
     ax.set_yticks(y, p["label"])
     ax.set_xlabel("Paired mean ROC-AUC difference (first level − second level)")
-    ax.set_title("Scaling contrasts within classifier (95% split-bootstrap intervals)")
+    ax.set_title("Scaling contrasts within classifier (95% Nadeau–Bengio intervals)")
     ax.grid(axis="x", alpha=0.25)
     fig.tight_layout()
     fig.savefig(PLOT_DIR / "paired_scaling_effects.png", dpi=200, bbox_inches="tight")
@@ -436,9 +531,12 @@ report = [
     f"Splits: {df['split'].nunique()}",
     "",
     "Interpretation cautions:",
-    "- The factorial model uses cluster-robust covariance by split.",
-    "- There are only 25 split clusters, and CV training sets overlap across splits.",
-    "- Paired intervals resample split-level clusters and remain exploratory.",
+    "- Joint factorial tests use a restricted wild cluster bootstrap (Rademacher",
+    "  weights at the split level, B=9999, seed=20261021).",
+    "- Paired contrasts use the Nadeau & Bengio (2003) corrected resampled t-test",
+    "  (rho = n_test/n_train = 0.25 for 5-fold CV; df = 24).",
+    "- There are only 25 split clusters, and CV training sets overlap across splits;",
+    "  corrected p-values are still best treated as supportive, not definitive.",
     "- Repeat mapping assumes splits were stored as five consecutive folds per repeat.",
     "- Mask-seed analyses are descriptive robustness checks, not independent validation.",
 ]
