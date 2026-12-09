@@ -1,0 +1,50 @@
+[
+  {
+    "condition": "mice_robust",
+    "n_splits": 25,
+    "mean_auc": 0.8071629629629631,
+    "sd_auc": 0.031175677627804183,
+    "ci95_lower": 0.794956180992313,
+    "ci95_upper": 0.8191472676450036
+  },
+  {
+    "condition": "median_standard",
+    "n_splits": 25,
+    "mean_auc": 0.7987297926857676,
+    "sd_auc": 0.028718606956119316,
+    "ci95_lower": 0.7873873841136736,
+    "ci95_upper": 0.809040724435127
+  },
+  {
+    "condition": "mean_robust",
+    "n_splits": 25,
+    "mean_auc": 0.7956596319590031,
+    "sd_auc": 0.03938151441742712,
+    "ci95_lower": 0.7801004507337528,
+    "ci95_upper": 0.8106110423945959
+  },
+  {
+    "condition": "median_robust_sd_fallback",
+    "n_splits": 25,
+    "mean_auc": 0.7951272303750291,
+    "sd_auc": 0.030214870984877816,
+    "ci95_lower": 0.7832903890053575,
+    "ci95_upper": 0.8063065734917307
+  },
+  {
+    "condition": "median_robust_drop_insulin",
+    "n_splits": 25,
+    "mean_auc": 0.7935203820172373,
+    "sd_auc": 0.0274663978950807,
+    "ci95_lower": 0.7827619543442813,
+    "ci95_upper": 0.8038017225716283
+  },
+  {
+    "condition": "median_robust",
+    "n_splits": 25,
+    "mean_auc": 0.7571566736547869,
+    "sd_auc": 0.04844426202918806,
+    "ci95_lower": 0.7375961576985791,
+    "ci95_upper": 0.7757723549965058
+  }
+]

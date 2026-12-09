@@ -1,0 +1,42 @@
+[
+  {
+    "baseline": "median_robust",
+    "comparison": "mean_robust",
+    "mean_auc_difference": 0.03850295830421617,
+    "ci95_lower": 0.028842147682273472,
+    "ci95_upper": 0.048814707663638504,
+    "n_splits": 25
+  },
+  {
+    "baseline": "median_robust",
+    "comparison": "median_robust_drop_insulin",
+    "mean_auc_difference": 0.03636370836245049,
+    "ci95_lower": 0.022989767062660135,
+    "ci95_upper": 0.05146916724900997,
+    "n_splits": 25
+  },
+  {
+    "baseline": "median_robust",
+    "comparison": "median_robust_sd_fallback",
+    "mean_auc_difference": 0.03797055672024224,
+    "ci95_lower": 0.024769479385045413,
+    "ci95_upper": 0.0518459282552993,
+    "n_splits": 25
+  },
+  {
+    "baseline": "median_robust",
+    "comparison": "median_standard",
+    "mean_auc_difference": 0.041573119030980675,
+    "ci95_lower": 0.028379892848823675,
+    "ci95_upper": 0.05577431865828091,
+    "n_splits": 25
+  },
+  {
+    "baseline": "median_robust",
+    "comparison": "mice_robust",
+    "mean_auc_difference": 0.050006289308176105,
+    "ci95_lower": 0.0360911390635919,
+    "ci95_upper": 0.0646145620778011,
+    "n_splits": 25
+  }
+]

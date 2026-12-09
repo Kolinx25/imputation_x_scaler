@@ -1,0 +1,98 @@
+[
+  {
+    "feature": "Age",
+    "pre_existing_mean": 0.0,
+    "pre_existing_min": 0.0,
+    "pre_existing_max": 0.0,
+    "simulated_mean": 0.0,
+    "simulated_min": 0.0,
+    "simulated_max": 0.0,
+    "total_mean": 0.0,
+    "total_min": 0.0,
+    "total_max": 0.0
+  },
+  {
+    "feature": "BMI",
+    "pre_existing_mean": 0.014344374111831891,
+    "pre_existing_min": 0.0,
+    "pre_existing_max": 0.032679738562091505,
+    "simulated_mean": 0.20097360628577193,
+    "simulated_min": 0.1437908496732026,
+    "simulated_max": 0.3137254901960784,
+    "total_mean": 0.21252523694167932,
+    "total_min": 0.1503267973856209,
+    "total_max": 0.32679738562091504
+  },
+  {
+    "feature": "BloodPressure",
+    "pre_existing_mean": 0.045628972872152285,
+    "pre_existing_min": 0.025974025974025976,
+    "pre_existing_max": 0.0718954248366013,
+    "simulated_mean": 0.20050279216489264,
+    "simulated_min": 0.14285714285714285,
+    "simulated_max": 0.27450980392156865,
+    "total_mean": 0.23833073564940468,
+    "total_min": 0.16883116883116883,
+    "total_max": 0.30718954248366015
+  },
+  {
+    "feature": "DiabetesPedigreeFunction",
+    "pre_existing_mean": 0.0,
+    "pre_existing_min": 0.0,
+    "pre_existing_max": 0.0,
+    "simulated_mean": 0.1993170855062888,
+    "simulated_min": 0.13636363636363635,
+    "simulated_max": 0.26143790849673204,
+    "total_mean": 0.1993170855062888,
+    "total_min": 0.13636363636363635,
+    "total_max": 0.26143790849673204
+  },
+  {
+    "feature": "Glucose",
+    "pre_existing_mean": 0.0065153322552829376,
+    "pre_existing_min": 0.0,
+    "pre_existing_max": 0.026143790849673203,
+    "simulated_mean": 0.20150734891551403,
+    "simulated_min": 0.13725490196078433,
+    "simulated_max": 0.2875816993464052,
+    "total_mean": 0.20685986832832637,
+    "total_min": 0.13725490196078433,
+    "total_max": 0.2875816993464052
+  },
+  {
+    "feature": "Insulin",
+    "pre_existing_mean": 0.4862795590801025,
+    "pre_existing_min": 0.38562091503267976,
+    "pre_existing_max": 0.5620915032679739,
+    "simulated_mean": 0.1971998973568593,
+    "simulated_min": 0.13071895424836602,
+    "simulated_max": 0.2549019607843137,
+    "total_mean": 0.5736294312165384,
+    "total_min": 0.45454545454545453,
+    "total_max": 0.6558441558441559
+  },
+  {
+    "feature": "Pregnancies",
+    "pre_existing_mean": 0.0,
+    "pre_existing_min": 0.0,
+    "pre_existing_max": 0.0,
+    "simulated_mean": 0.19852515315603037,
+    "simulated_min": 0.13725490196078433,
+    "simulated_max": 0.2727272727272727,
+    "total_mean": 0.19852515315603037,
+    "total_min": 0.13725490196078433,
+    "total_max": 0.2727272727272727
+  },
+  {
+    "feature": "SkinThickness",
+    "pre_existing_mean": 0.2959526649725875,
+    "pre_existing_min": 0.2077922077922078,
+    "pre_existing_max": 0.37662337662337664,
+    "simulated_mean": 0.1998210762231171,
+    "simulated_min": 0.11688311688311688,
+    "simulated_max": 0.28104575163398693,
+    "total_mean": 0.4232682726127778,
+    "total_min": 0.34415584415584416,
+    "total_max": 0.5324675324675324
+  }
+]

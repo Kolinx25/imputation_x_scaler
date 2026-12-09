@@ -1,0 +1,170 @@
+[
+  {
+    "imputation": "mean",
+    "feature": "Age",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "BMI",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "BloodPressure",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "DiabetesPedigreeFunction",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "Glucose",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "Insulin",
+    "n_fits": 75,
+    "n_zero_iqr": 5,
+    "pct_zero_iqr": 6.666666666666667
+  },
+  {
+    "imputation": "mean",
+    "feature": "Pregnancies",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mean",
+    "feature": "SkinThickness",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "Age",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "BMI",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "BloodPressure",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "DiabetesPedigreeFunction",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "Glucose",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "Insulin",
+    "n_fits": 75,
+    "n_zero_iqr": 75,
+    "pct_zero_iqr": 100.0
+  },
+  {
+    "imputation": "median",
+    "feature": "Pregnancies",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "median",
+    "feature": "SkinThickness",
+    "n_fits": 75,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "Age",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "BMI",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "BloodPressure",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "DiabetesPedigreeFunction",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "Glucose",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "Insulin",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "Pregnancies",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  },
+  {
+    "imputation": "mice",
+    "feature": "SkinThickness",
+    "n_fits": 375,
+    "n_zero_iqr": 0,
+    "pct_zero_iqr": 0.0
+  }
+]
