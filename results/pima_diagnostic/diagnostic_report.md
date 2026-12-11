@@ -81,3 +81,35 @@ Frequency of zero-IQR features after imputation (training folds only). For MICE,
 - Reference MICE (m=5) + RobustScaler: 0.8072 (95% CI 0.7950–0.8191). Only this reference reliably returns the RBF-SVM AUC to the ~0.80 region (lower CI ≥ 0.795).
 
 **Conclusion:** The low AUC under Median + RobustScaler appears driven by the interaction between median imputation of heavily missing features (especially Insulin) and RobustScaler's zero-IQR fallback. Both proposed fixes move AUC back toward ~0.80, but MICE-based imputation is the only condition that clearly restores performance.
+
+## (e) Scaled-matrix range per cell (min–max of X_train / X_val)
+
+| condition | imputation | scaling | train_min_mean | train_max_mean | train_range | val_min_mean | val_max_mean | val_range | n_cells |
+|---|---|---|---|---|---|---|---|---|---|
+| mean_robust | mean | robust | -32.0815 | 138.9966 | 171.0781 | -30.2795 | 128.2903 | 158.5698 | 75 |
+| median_robust | median | robust | -107.0133 | 651.2800 | 758.2933 | -100.6667 | 479.3200 | 579.9867 | 75 |
+| median_robust_drop_insulin | median | robust_no_insulin | -6.8298 | 14.5756 | 21.4054 | -6.0993 | 9.4756 | 15.5749 | 75 |
+| median_robust_sd_fallback | median | robust_sd_fallback | -6.8298 | 14.6944 | 21.5242 | -6.0993 | 9.7687 | 15.8680 | 75 |
+| median_standard | median | standard | -4.1906 | 8.4148 | 12.6054 | -3.3586 | 6.7752 | 10.1338 | 75 |
+| mice_robust | mice | robust | -2.8742 | 5.0892 | 7.9634 | -2.4246 | 4.3715 | 6.7961 | 375 |
+
+Values are averaged across all 75 split-mask units (MICE: per-draw averages pooled).  A large `train_range` indicates that after imputation + scaling, features still span a wide numeric interval, which directly affects the RBF kernel bandwidth.
+
+## (f) Effective RBF kernel gamma per cell
+
+`gamma_effective = 1 / (n_features * var(X_train_scaled))`, i.e. what `SVC(gamma='scale')` actually uses internally.  Larger variance in the scaled matrix → smaller gamma → wider RBF basis function.
+
+| condition | imputation | scaling | gamma_mean | gamma_sd | gamma_min | gamma_max | n_cells |
+|---|---|---|---|---|---|---|---|
+| mean_robust | mean | robust | 0.020552 | 0.012920 | 0.000006 | 0.045461 | 75 |
+| median_robust | median | robust | 0.000167 | 0.000026 | 0.000129 | 0.000264 | 75 |
+| median_robust_drop_insulin | median | robust_no_insulin | 0.088654 | 0.017885 | 0.044744 | 0.129399 | 75 |
+| median_robust_sd_fallback | median | robust_sd_fallback | 0.081177 | 0.015155 | 0.042827 | 0.114572 | 75 |
+| median_standard | median | standard | 0.125000 | 0.000000 | 0.125000 | 0.125000 | 75 |
+| mice_robust | mice | robust | 0.215086 | 0.005230 | 0.200670 | 0.232846 | 375 |
+
+- **mean+Robust:** γ̄ = 0.020552 (SD = 0.012920)
+
+- **median+Robust:** γ̄ = 0.000167 (SD = 0.000026)
+
+- **mice+Robust:** γ̄ = 0.215086 (SD = 0.005230)

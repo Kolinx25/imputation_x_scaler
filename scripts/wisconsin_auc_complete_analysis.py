@@ -39,6 +39,12 @@ import patsy
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
 from scipy.stats import t as t_dist
+from sklearn.model_selection import RepeatedStratifiedKFold
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import StandardScaler, RobustScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -50,6 +56,7 @@ from reporting_utils import (
     format_classifier_label,
     plot_condition_heatmaps,
     plot_scaling_lines,
+    plot_scaling_paired_differences,
     resolve_classifier_order,
     summarize_condition_metric,
 )
@@ -73,6 +80,78 @@ T_975 = float(t_dist.ppf(0.975, NB_DF))
 
 FACTORS = ["classifier", "imputation", "scaling"]
 RNG = np.random.default_rng(BOOT_SEED)
+
+# Oracle/complete baseline uses the same seeds as the original experiment.
+MASTER_SEED = 2026
+SEED_CV_ORACLE = MASTER_SEED + 2
+SEED_MODEL_ORACLE = MASTER_SEED + 4
+
+
+def load_wbcd_complete(path: Path):
+    """Load the original complete WBCD data used to generate the MAR experiment."""
+    ws = pd.read_csv(path, header=None)
+    base_features = [
+        "radius", "texture", "perimeter", "area", "smoothness",
+        "compactness", "concavity", "concave_points", "symmetry", "fractal_dimension",
+    ]
+    suffixes = ["mean", "se", "worst"]
+    column_names = ["id", "diagnosis"] + [
+        f"{feat}_{sfx}" for feat in base_features for sfx in suffixes
+    ]
+    ws.columns = column_names
+    ws["diagnosis"] = ws["diagnosis"].map({"M": 1, "B": 0})
+    ws = ws.drop(columns="id")
+    X = ws.drop(columns="diagnosis")
+    y = ws["diagnosis"]
+    return X, y
+
+
+def make_scaler(method: str):
+    if method == "none":
+        return None
+    if method == "standard":
+        return StandardScaler()
+    if method == "robust":
+        return RobustScaler()
+    raise ValueError(f"Unknown scaling method: {method}")
+
+
+def make_classifier(name: str):
+    if name == "logistic_regression":
+        return LogisticRegression(solver="liblinear", random_state=SEED_MODEL_ORACLE, max_iter=10000)
+    if name == "random_forest":
+        return RandomForestClassifier(n_estimators=100, random_state=SEED_MODEL_ORACLE, n_jobs=1)
+    if name == "rbf_svm":
+        return SVC(kernel="rbf", C=1.0, gamma="scale", random_state=SEED_MODEL_ORACLE)
+    raise ValueError(f"Unknown classifier: {name}")
+
+
+def compute_oracle_auc_wbcd(X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
+    """ROC-AUC on the complete (unmasked) WBCD data for each split/classifier/scaling."""
+    cv = RepeatedStratifiedKFold(n_splits=5, n_repeats=5, random_state=SEED_CV_ORACLE)
+    splits = list(cv.split(X, y))
+    records = []
+    for split_number, (train_idx, val_idx) in enumerate(splits, start=1):
+        X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+        y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+        for scaling in ["none", "standard", "robust"]:
+            for clf_name in ["logistic_regression", "random_forest", "rbf_svm"]:
+                scaler = make_scaler(scaling)
+                Xt = X_train if scaler is None else scaler.fit_transform(X_train)
+                Xv = X_val if scaler is None else scaler.transform(X_val)
+                model = make_classifier(clf_name)
+                model.fit(Xt, y_train)
+                if hasattr(model, "predict_proba"):
+                    scores = model.predict_proba(Xv)[:, 1]
+                else:
+                    scores = model.decision_function(Xv)
+                records.append({
+                    "split": split_number,
+                    "classifier": clf_name,
+                    "scaling": scaling,
+                    "auc_oracle": roc_auc_score(y_val, scores),
+                })
+    return pd.DataFrame(records)
 
 # ---------------------------- Load/check data ---------------------------
 
@@ -260,15 +339,34 @@ table3_wbcd.to_csv(OUT / "table3_wbcd_auc_by_condition.csv", index=False)
     encoding="utf-8",
 )
 
-if "f1" in df.columns:
-    supp_dir = PROJECT_ROOT / "results" / "supplementary_f1_tables"
+# Full format: Mean (SD) | Median [IQR] — for transparency of heavy-tailed cells.
+table3_wbcd_full = build_table3_format(cell_summary, metric="auc", full=True)
+table3_wbcd_full.to_csv(OUT / "table3_wbcd_auc_full.csv", index=False)
+(OUT / "table3_wbcd_auc_full.md").write_text(
+    "# Table 3 (WBCD): Mean (SD) | Median [IQR] ROC-AUC by Condition\n\n"
+    + dataframe_to_markdown(table3_wbcd_full)
+    + "\n",
+    encoding="utf-8",
+)
+
+if "pr_auc" in df.columns:
+    supp_dir = PROJECT_ROOT / "results" / "supplementary_tables"
     supp_dir.mkdir(parents=True, exist_ok=True)
-    f1_summary_wbcd = summarize_condition_metric(df, metric="f1", factors=FACTORS)
-    table_s1 = build_table3_format(f1_summary_wbcd, metric="f1")
-    table_s1.to_csv(supp_dir / "table_s1_wbcd_f1_by_condition.csv", index=False)
-    (supp_dir / "table_s1_wbcd_f1_by_condition.md").write_text(
-        "# Supplementary Table S1 (WBCD): Mean (SD) F1-Score by Condition\n\n"
+    prauc_summary_wbcd = summarize_condition_metric(df, metric="pr_auc", factors=FACTORS)
+    table_s1 = build_table3_format(prauc_summary_wbcd, metric="pr_auc")
+    table_s1.to_csv(supp_dir / "table_s1_wbcd_pr_auc_by_condition.csv", index=False)
+    (supp_dir / "table_s1_wbcd_pr_auc_by_condition.md").write_text(
+        "# Supplementary Table S1 (WBCD): Mean (SD) PR-AUC by Condition\n\n"
         + dataframe_to_markdown(table_s1)
+        + "\n",
+        encoding="utf-8",
+    )
+    # Full format.
+    table_s1_full = build_table3_format(prauc_summary_wbcd, metric="pr_auc", full=True)
+    table_s1_full.to_csv(supp_dir / "table_s1_wbcd_pr_auc_full.csv", index=False)
+    (supp_dir / "table_s1_wbcd_pr_auc_full.md").write_text(
+        "# Supplementary Table S1 (WBCD): Mean (SD) | Median [IQR] PR-AUC by Condition\n\n"
+        + dataframe_to_markdown(table_s1_full)
         + "\n",
         encoding="utf-8",
     )
@@ -293,20 +391,33 @@ def unit_level_means(data, factor, extra_grouping=None):
             .reset_index()
     )
 
-def contrast_table(data, factor, extra_grouping=None):
+def contrast_table(data, factor, extra_grouping=None, baseline=None):
     """
     Pairwise level contrasts, matched within unit.
 
     Inference uses the Nadeau & Bengio (2003) corrected resampled t-test to
     account for overlap between CV training sets. Positive differences favour
-    level_a.
+    level_a (or the non-baseline level when ``baseline`` is supplied).
+
+    Parameters
+    ----------
+    baseline : str | None
+        If provided, only contrasts of ``level - baseline`` are computed.
+        This is used for Fig. 3 / 7 scaling effects, where the reference is
+        ``none`` and the rendered contrasts are ``standard - none`` and
+        ``robust - none``.
     """
     extra_grouping = list(extra_grouping or [])
     means = unit_level_means(data, factor, extra_grouping)
     level_list = sorted(means[factor].astype(str).unique())
     outputs = []
 
-    for a, b in itertools.combinations(level_list, 2):
+    if baseline is not None and baseline in level_list:
+        pairs = [(level, baseline) for level in level_list if level != baseline]
+    else:
+        pairs = list(itertools.combinations(level_list, 2))
+
+    for a, b in pairs:
         sub = means[means[factor].astype(str).isin([a, b])]
         idx_cols = ["split", "unit_id"] + extra_grouping
         wide = sub.pivot(index=idx_cols, columns=factor, values="auc").reset_index()
@@ -355,9 +466,16 @@ paired_main = pd.concat(
 paired_main.to_csv(OUT / "paired_main_effects.csv", index=False)
 
 paired_scaling = contrast_table(
-    df, "scaling", extra_grouping=["classifier"]
+    df, "scaling", extra_grouping=["classifier"], baseline="none"
 )
 paired_scaling.to_csv(OUT / "paired_scaling_by_classifier.csv", index=False)
+
+paired_scaling_by_imputation = contrast_table(
+    df, "scaling", extra_grouping=["classifier", "imputation"], baseline="none"
+)
+paired_scaling_by_imputation.to_csv(
+    OUT / "paired_scaling_by_classifier_imputation.csv", index=False
+)
 
 paired_imputation = contrast_table(
     df, "imputation", extra_grouping=["classifier", "scaling"]
@@ -366,22 +484,59 @@ paired_imputation.to_csv(
     OUT / "paired_imputation_by_classifier_scaling.csv", index=False
 )
 
+# Complete/oracle baseline for secondary loss panel.
+X_wbcd, y_wbcd = load_wbcd_complete(PROJECT_ROOT / "data" / "raw" / "wdbc.data")
+oracle_wbcd = compute_oracle_auc_wbcd(X_wbcd, y_wbcd)
+df_loss = df.merge(oracle_wbcd, on=["split", "classifier", "scaling"], how="left")
+df_loss["auc_loss"] = df_loss["auc_oracle"] - df_loss["auc"]
+loss_split_wbcd = (
+    df_loss.groupby(["split", "classifier", "imputation"], observed=True)["auc_loss"]
+    .mean()
+    .reset_index()
+)
+loss_rows_wbcd = []
+for (clf, imp), g in loss_split_wbcd.groupby(["classifier", "imputation"], observed=True):
+    vals = g.groupby("split")["auc_loss"].mean().sort_index().to_numpy()
+    if len(vals) < 2:
+        continue
+    nb = nadeau_bengio_stats(vals)
+    if nb is None:
+        continue
+    row = {"classifier": clf, "imputation": imp, **nb}
+    loss_rows_wbcd.append(row)
+loss_wbcd_df = pd.DataFrame(loss_rows_wbcd)
+if not loss_wbcd_df.empty:
+    loss_wbcd_df.to_csv(OUT / "discrimination_loss_vs_oracle.csv", index=False)
+
 print("\nSTEP 2: Paired main-effect comparisons")
 print(paired_main.to_string(index=False))
 print("\nSTEP 2: Scaling contrasts within classifier")
 print(paired_scaling.to_string(index=False))
+print("\nSTEP 2: Scaling contrasts within classifier × imputation")
+print(paired_scaling_by_imputation.to_string(index=False))
 
-#  Step 3: plots 
+#  Step 3: plots
 
-# Plot 1: mean AUC by scaling, separate panel per classifier, line per imputation.
+# Fig. 3: paired-difference forest plot for scaling effects + optional oracle-loss panel.
+# Does NOT show raw cell means; those are reserved for Fig. 4.
+if not paired_scaling_by_imputation.empty:
+    plot_scaling_paired_differences(
+        paired_scaling_by_imputation,
+        loss_df=loss_wbcd_df if not loss_wbcd_df.empty else None,
+        out_path=PLOT_DIR / "fig3_scaling_paired_differences.png",
+        title="WBCD: Scaling effects and complete-data oracle loss",
+        dataset_label="WBCD",
+    )
+
+# Keep the original mean±SD line plot available as a supplementary figure.
 plot_scaling_lines(
     df,
-    out_path=PLOT_DIR / "auc_scaling_classifier_imputation.png",
-    title="ROC-AUC by scaling, classifier, and imputation",
+    out_path=PLOT_DIR / "supp_scaling_mean_sd_lines.png",
+    title="WBCD: ROC-AUC by scaling, classifier, and imputation (mean ± SD)",
     ylabel="ROC-AUC (mean ± SD across evaluations)",
 )
 
-# Plot 2 (Fig. 4): 3x3 heatmap of cell means per classifier from shared summary.
+# Fig. 4: 3×3 heatmap of cell means per classifier from shared summary.
 plot_condition_heatmaps(
     cell_summary,
     out_path=PLOT_DIR / "auc_condition_heatmaps.png",
@@ -389,7 +544,7 @@ plot_condition_heatmaps(
     metric="auc",
 )
 
-# Plot 3: distribution of AUC across all condition evaluations by classifier.
+# Supplementary: distribution of AUC across all condition evaluations by classifier.
 classifiers = resolve_classifier_order(df["classifier"].unique())
 fig, ax = plt.subplots(figsize=(8, 5))
 box_data = [df.loc[df["classifier"] == c, "auc"].to_numpy() for c in classifiers]
@@ -404,26 +559,6 @@ ax.grid(axis="y", alpha=0.25)
 fig.tight_layout()
 fig.savefig(PLOT_DIR / "auc_distributions_by_classifier.png", dpi=200, bbox_inches="tight")
 plt.close(fig)
-
-# Plot 4: paired effect plot for scaling by classifier.
-if not paired_scaling.empty:
-    p = paired_scaling.copy()
-    p["label"] = p["classifier"].astype(str) + ": " + p["contrast"]
-    p = p.sort_values(["classifier", "contrast"]).reset_index(drop=True)
-    fig, ax = plt.subplots(figsize=(9, max(4.5, 0.45 * len(p))))
-    y = np.arange(len(p))
-    x = p["mean_auc_difference"].to_numpy()
-    low = x - p["ci95_lower_nb"].to_numpy()
-    high = p["ci95_upper_nb"].to_numpy() - x
-    ax.errorbar(x, y, xerr=np.vstack([low, high]), fmt="o", capsize=3)
-    ax.axvline(0, linestyle="--", linewidth=1)
-    ax.set_yticks(y, p["label"])
-    ax.set_xlabel("Paired mean ROC-AUC difference (first level − second level)")
-    ax.set_title("Scaling contrasts within classifier (95% Nadeau–Bengio intervals)")
-    ax.grid(axis="x", alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(PLOT_DIR / "paired_scaling_effects.png", dpi=200, bbox_inches="tight")
-    plt.close(fig)
 
 print(f"\nSTEP 3: Plots saved in {PLOT_DIR.resolve()}")
 

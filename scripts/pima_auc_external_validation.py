@@ -46,7 +46,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.svm import SVC
 from sklearn.model_selection import RepeatedStratifiedKFold
-from sklearn.metrics import roc_auc_score, f1_score
+from sklearn.metrics import roc_auc_score, average_precision_score
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
 
@@ -60,6 +60,7 @@ from reporting_utils import (
     format_classifier_label,
     plot_condition_heatmaps,
     plot_scaling_lines,
+    plot_scaling_paired_differences,
     resolve_classifier_order,
     summarize_condition_metric,
 )
@@ -275,6 +276,65 @@ def make_classifier(name):
     raise ValueError(f"Unknown classifier: {name}")
 
 
+def evaluate_imputation_accuracy_pima(
+    X_val_imputed: np.ndarray,
+    X_val_ground_truth: pd.DataFrame,
+    val_mask: pd.DataFrame,
+    feature_columns: list[str],
+    X_train_for_sd: pd.DataFrame,
+    zero_as_missing_cols: list[str],
+) -> list[dict]:
+    """Compute imputation accuracy on artificially MAR-masked validation entries.
+
+    For Pima, only evaluates on cells that were (a) artificially masked by our
+    MAR process AND (b) had a known ground-truth value before masking — i.e.
+    excludes zero-coded pre-existing missingness whose true values are unknown.
+
+    Returns one dict per feature with RMSE, MAE, and NRMSE (RMSE / training SD).
+    """
+    records = []
+    for j, feat in enumerate(feature_columns):
+        gt = X_val_ground_truth[feat].to_numpy(dtype=float)
+        imp = X_val_imputed[:, j]
+
+        # Identify which entries were artificially MAR-masked.
+        if feat in val_mask.columns:
+            mar_mask = val_mask[feat].to_numpy()
+        else:
+            mar_mask = np.zeros(len(gt), dtype=bool)
+
+        # Exclude pre-existing zero-coded missingness from evaluation
+        # because those ground-truth values are unknown.
+        if feat in zero_as_missing_cols:
+            # Original ground truth has NaN where zeros were recoded.
+            known_gt = gt.copy()  # already NaN for zero-coded missings
+            eval_idx = np.where(mar_mask & np.isfinite(known_gt))[0]
+        else:
+            # No pre-existing missingness; all MAR-masked entries are fair game.
+            eval_idx = np.where(mar_mask)[0]
+
+        if len(eval_idx) == 0:
+            continue
+
+        gt_eval = gt[eval_idx]
+        imp_eval = imp[eval_idx]
+        errors = imp_eval - gt_eval
+
+        rmse = float(np.sqrt(np.mean(errors ** 2)))
+        mae = float(np.mean(np.abs(errors)))
+        train_sd = float(X_train_for_sd[feat].std(ddof=1))
+        nrmse = rmse / train_sd if train_sd > 1e-12 else np.nan
+
+        records.append({
+            "feature": feat,
+            "n_masked_known_gt": int(len(eval_idx)),
+            "rmse": round(rmse, 6),
+            "mae": round(mae, 6),
+            "nrmse": round(nrmse, 6),
+        })
+    return records
+
+
 # RUN EXPERIMENT
 parser = argparse.ArgumentParser(description="Pima external validation and analysis.")
 parser.add_argument(
@@ -296,6 +356,7 @@ if args.analysis_only:
     print(f"\nLoaded existing experiment results: {RESULTS_FILE}")
 else:
     results = []
+    imputation_accuracy_records: list[dict] = []
 
     for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
         X_train = X.iloc[train_idx].copy()
@@ -340,12 +401,34 @@ else:
                         for m in range(N_MICE_IMPUTATIONS)
                     ):
                         raise ValueError(f"Non-finite imputed values: {unit_id}, mice")
+                    # Imputation accuracy: mean of MICE draws vs ground truth.
+                    X_val_mice_mean = np.mean(X_val_imp_list, axis=0)
+                    acc_records = evaluate_imputation_accuracy_pima(
+                        X_val_mice_mean, X_val, val_mask,
+                        MISSINGNESS_TARGETS, X_train, ZERO_AS_MISSING,
+                    )
+                    for r in acc_records:
+                        r["unit_id"] = unit_id
+                        r["split"] = split_number
+                        r["mask_id"] = mask_number
+                        r["imputation"] = "mice"
+                        imputation_accuracy_records.append(r)
                 else:
                     imputer = make_imputer(imputation)
                     X_train_imp = imputer.fit_transform(X_train_mar)
                     X_val_imp = imputer.transform(X_val_mar)
                     if not (np.isfinite(X_train_imp).all() and np.isfinite(X_val_imp).all()):
                         raise ValueError(f"Non-finite imputed values: {unit_id}, {imputation}")
+                    acc_records = evaluate_imputation_accuracy_pima(
+                        X_val_imp, X_val, val_mask,
+                        MISSINGNESS_TARGETS, X_train, ZERO_AS_MISSING,
+                    )
+                    for r in acc_records:
+                        r["unit_id"] = unit_id
+                        r["split"] = split_number
+                        r["mask_id"] = mask_number
+                        r["imputation"] = imputation
+                        imputation_accuracy_records.append(r)
 
                 for scaling in SCALINGS:
                     for classifier_name in CLASSIFIERS:
@@ -426,13 +509,13 @@ expected_rows = (
 )
 if len(results_df) != expected_rows:
     raise AssertionError(f"Expected {expected_rows} rows, found {len(results_df)}")
-if not np.isfinite(results_df[["auc", "f1"]].to_numpy()).all():
-    raise ValueError("AUC/F1 has NaN or infinite values.")
+if not np.isfinite(results_df[["auc", "pr_auc"]].to_numpy()).all():
+    raise ValueError("AUC/PR-AUC has NaN or infinite values.")
 if (
     not results_df["auc"].between(0, 1).all()
-    or not results_df["f1"].between(0, 1).all()
+    or not results_df["pr_auc"].between(0, 1).all()
 ):
-    raise ValueError("AUC/F1 outside [0,1].")
+    raise ValueError("AUC/PR-AUC outside [0,1].")
 if results_df.duplicated(subset=["unit_id"] + FACTORS).any():
     raise AssertionError("Duplicate condition within an evaluation unit.")
 counts = results_df.groupby("unit_id").size()
@@ -443,6 +526,32 @@ if not counts.eq(27).all():
 if not args.analysis_only:
     results_df.to_csv(RESULTS_FILE, index=False)
     print(f"\nExperiment saved: {RESULTS_FILE}")
+
+    # Save imputation-accuracy summary.
+    if imputation_accuracy_records:
+        acc_df = pd.DataFrame(imputation_accuracy_records)
+        supp_dir = RESULTS_DIR / "supplementary_tables"
+        supp_dir.mkdir(parents=True, exist_ok=True)
+        acc_out = supp_dir / "imputation_accuracy_rmse.csv"
+        acc_df.to_csv(acc_out, index=False)
+        print(f"Imputation accuracy saved: {acc_out.resolve()}")
+
+        # Aggregate summary.
+        acc_summary = (
+            acc_df.groupby(["imputation", "feature"], observed=True)
+            .agg(
+                n_units=("unit_id", "count"),
+                total_masked_known_gt=("n_masked_known_gt", "sum"),
+                rmse_mean=("rmse", "mean"),
+                mae_mean=("mae", "mean"),
+                nrmse_mean=("nrmse", "mean"),
+                nrmse_sd=("nrmse", "std"),
+            )
+            .reset_index()
+            .round(6)
+        )
+        print("\nPima Imputation NRMSE (normalised by training SD) — lower is better:")
+        print(acc_summary.to_string(index=False))
 print(
     f"Rows: {len(results_df)}; units: {results_df['unit_id'].nunique()}; splits: {len(cv_splits)}"
 )
@@ -577,31 +686,57 @@ table3_pima.to_csv(ANALYSIS_DIR / "table3_pima_auc_by_condition.csv", index=Fals
     encoding="utf-8",
 )
 
-if "f1" in df.columns:
-    supp_dir = RESULTS_DIR / "supplementary_f1_tables"
+# Full format: Mean (SD) | Median [IQR].
+table3_pima_full = build_table3_format(cell_summary, metric="auc", full=True)
+table3_pima_full.to_csv(ANALYSIS_DIR / "table3_pima_auc_full.csv", index=False)
+(ANALYSIS_DIR / "table3_pima_auc_full.md").write_text(
+    "# Table 3 (Pima): Mean (SD) | Median [IQR] ROC-AUC by Condition\n\n"
+    + dataframe_to_markdown(table3_pima_full)
+    + "\n",
+    encoding="utf-8",
+)
+
+if "pr_auc" in df.columns:
+    supp_dir = RESULTS_DIR / "supplementary_tables"
     supp_dir.mkdir(parents=True, exist_ok=True)
-    f1_summary_pima = summarize_condition_metric(df, metric="f1", factors=FACTORS)
-    table_s2 = build_table3_format(f1_summary_pima, metric="f1")
-    table_s2.to_csv(supp_dir / "table_s2_pima_f1_by_condition.csv", index=False)
-    (supp_dir / "table_s2_pima_f1_by_condition.md").write_text(
-        "# Supplementary Table S2 (Pima): Mean (SD) F1-Score by Condition\n\n"
+    prauc_summary_pima = summarize_condition_metric(df, metric="pr_auc", factors=FACTORS)
+    table_s2 = build_table3_format(prauc_summary_pima, metric="pr_auc")
+    table_s2.to_csv(supp_dir / "table_s2_pima_pr_auc_by_condition.csv", index=False)
+    (supp_dir / "table_s2_pima_pr_auc_by_condition.md").write_text(
+        "# Supplementary Table S2 (Pima): Mean (SD) PR-AUC by Condition\n\n"
         + dataframe_to_markdown(table_s2)
+        + "\n",
+        encoding="utf-8",
+    )
+    # Full format.
+    table_s2_full = build_table3_format(prauc_summary_pima, metric="pr_auc", full=True)
+    table_s2_full.to_csv(supp_dir / "table_s2_pima_pr_auc_full.csv", index=False)
+    (supp_dir / "table_s2_pima_pr_auc_full.md").write_text(
+        "# Supplementary Table S2 (Pima): Mean (SD) | Median [IQR] PR-AUC by Condition\n\n"
+        + dataframe_to_markdown(table_s2_full)
         + "\n",
         encoding="utf-8",
     )
 
 
-def contrast_table(data, factor, extra_grouping=None):
+def contrast_table(data, factor, extra_grouping=None, baseline=None):
     """
     Pairwise level contrasts, matched within unit, with Nadeau & Bengio (2003)
-    corrected resampled t-test inference. Positive differences favour level_a.
+    corrected resampled t-test inference. Positive differences favour level_a
+    (or the non-baseline level when ``baseline`` is supplied).
     """
     extra_grouping = list(extra_grouping or [])
     group_cols = ["split", "unit_id"] + extra_grouping + [factor]
     means = data.groupby(group_cols, observed=True)["auc"].mean().reset_index()
     levels = sorted(means[factor].astype(str).unique())
     output = []
-    for a, b in itertools.combinations(levels, 2):
+
+    if baseline is not None and baseline in levels:
+        pairs = [(level, baseline) for level in levels if level != baseline]
+    else:
+        pairs = list(itertools.combinations(levels, 2))
+
+    for a, b in pairs:
         sub = means[means[factor].astype(str).isin([a, b])]
         idx_cols = ["split", "unit_id"] + extra_grouping
         wide = sub.pivot(index=idx_cols, columns=factor, values="auc").reset_index()
@@ -638,14 +773,89 @@ def contrast_table(data, factor, extra_grouping=None):
     return out
 
 
+def compute_oracle_auc_pima(
+    X_raw: pd.DataFrame, y_raw: pd.Series, splits: list
+) -> pd.DataFrame:
+    """No-simulated-MAR MICE baseline ROC-AUC on original Pima data per split/clf/scaling."""
+    records = []
+    for split_number, (train_idx, val_idx) in enumerate(splits, start=1):
+        X_tr = X_raw.iloc[train_idx]
+        X_va = X_raw.iloc[val_idx]
+        y_tr = y_raw.iloc[train_idx].to_numpy()
+        y_va = y_raw.iloc[val_idx].to_numpy()
+
+        mice_imps = make_mice_imputers(N_MICE_IMPUTATIONS)
+        Xt_list = [imp.fit_transform(X_tr) for imp in mice_imps]
+        Xv_list = [imp.transform(X_va) for imp in mice_imps]
+
+        for scaling in SCALINGS:
+            for clf_name in CLASSIFIERS:
+                prob_list = []
+                for m in range(N_MICE_IMPUTATIONS):
+                    scaler = make_scaler(scaling)
+                    if scaler is None:
+                        Xt_f, Xv_f = Xt_list[m], Xv_list[m]
+                    else:
+                        Xt_f = scaler.fit_transform(Xt_list[m])
+                        Xv_f = scaler.transform(Xv_list[m])
+                    model = make_classifier(clf_name)
+                    model.fit(Xt_f, y_tr)
+                    if hasattr(model, "predict_proba"):
+                        prob_list.append(model.predict_proba(Xv_f)[:, 1])
+                    else:
+                        prob_list.append(model.decision_function(Xv_f))
+                scores = np.mean(prob_list, axis=0)
+                records.append(
+                    {
+                        "split": split_number,
+                        "classifier": clf_name,
+                        "scaling": scaling,
+                        "auc_oracle": roc_auc_score(y_va, scores),
+                    }
+                )
+    return pd.DataFrame(records)
+
+
 paired_main = pd.concat([contrast_table(df, f) for f in FACTORS], ignore_index=True)
 paired_main.to_csv(ANALYSIS_DIR / "paired_main_effects.csv", index=False)
-contrast_table(df, "scaling", ["classifier"]).to_csv(
-    ANALYSIS_DIR / "paired_scaling_by_classifier.csv", index=False
+paired_scaling = contrast_table(df, "scaling", ["classifier"], baseline="none")
+paired_scaling.to_csv(ANALYSIS_DIR / "paired_scaling_by_classifier.csv", index=False)
+paired_scaling_by_imputation = contrast_table(
+    df, "scaling", ["classifier", "imputation"], baseline="none"
+)
+paired_scaling_by_imputation.to_csv(
+    ANALYSIS_DIR / "paired_scaling_by_classifier_imputation.csv", index=False
 )
 contrast_table(df, "imputation", ["classifier", "scaling"]).to_csv(
     ANALYSIS_DIR / "paired_imputation_by_classifier_scaling.csv", index=False
 )
+
+oracle_cache = ANALYSIS_DIR / "oracle_auc_baseline.csv"
+if args.analysis_only and oracle_cache.exists():
+    oracle_pima = pd.read_csv(oracle_cache)
+else:
+    oracle_pima = compute_oracle_auc_pima(X, y, cv_splits)
+    oracle_pima.to_csv(oracle_cache, index=False)
+
+df_loss = df.merge(oracle_pima, on=["split", "classifier", "scaling"], how="left")
+df_loss["auc_loss"] = df_loss["auc_oracle"] - df_loss["auc"]
+loss_split_pima = (
+    df_loss.groupby(["split", "classifier", "imputation"], observed=True)["auc_loss"]
+    .mean()
+    .reset_index()
+)
+loss_rows_pima = []
+for (clf, imp), g in loss_split_pima.groupby(["classifier", "imputation"], observed=True):
+    vals = g.groupby("split")["auc_loss"].mean().sort_index().to_numpy()
+    if len(vals) < 2:
+        continue
+    nb = nadeau_bengio_stats(vals)
+    if nb is None:
+        continue
+    loss_rows_pima.append({"classifier": clf, "imputation": imp, **nb})
+loss_pima_df = pd.DataFrame(loss_rows_pima)
+if not loss_pima_df.empty:
+    loss_pima_df.to_csv(ANALYSIS_DIR / "discrimination_loss_vs_oracle.csv", index=False)
 
 
 # Robustness summaries by repeat and mask seed.
@@ -677,14 +887,29 @@ pd.DataFrame(
 ).to_csv(ANALYSIS_DIR / "robustness_by_mask_seed.csv", index=False)
 
 # ------------------------------ PLOTS ----------------------------------
+
+# Fig. 7: Paired-difference forest plot for scaling effects + baseline loss panel.
+# Does NOT show raw cell means; those are reserved for Fig. 6.
+if not paired_scaling_by_imputation.empty:
+    plot_scaling_paired_differences(
+        paired_scaling_by_imputation,
+        loss_df=loss_pima_df if not loss_pima_df.empty else None,
+        out_path=PLOT_DIR / "fig7_scaling_paired_differences.png",
+        title="Pima: Scaling effects and no-simulated-MAR baseline loss",
+        dataset_label="Pima",
+        loss_panel_title="Pima: Loss relative to unmasked MICE baseline (no simulated MAR)",
+        loss_xlabel="Discrimination loss ΔROC-AUC = AUC_baseline − AUC_condition (95% NB CI)",
+    )
+
+# Keep the original mean±SD line plot available as a supplementary figure.
 plot_scaling_lines(
     df,
-    out_path=PLOT_DIR / "auc_scaling_classifier_imputation.png",
-    title="Pima: ROC-AUC by scaling, classifier and imputation",
+    out_path=PLOT_DIR / "supp_scaling_mean_sd_lines.png",
+    title="Pima: ROC-AUC by scaling, classifier and imputation (mean ± SD)",
     ylabel="ROC-AUC (mean ± SD)",
 )
 
-# Fig. 6: 3x3 heatmap of cell means per classifier from shared summary.
+# Fig. 6: 3×3 heatmap of cell means per classifier from shared summary.
 plot_condition_heatmaps(
     cell_summary,
     out_path=PLOT_DIR / "auc_condition_heatmaps.png",

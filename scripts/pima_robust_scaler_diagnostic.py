@@ -201,8 +201,17 @@ def rbf_svm_auc(
     y_val: np.ndarray,
     scaler=None,
     sd_fallback: bool = False,
-) -> float:
-    """Fit scaler (optional), train RBF-SVM, return ROC-AUC on validation."""
+) -> tuple[float, dict]:
+    """Fit scaler (optional), train RBF-SVM, return ROC-AUC on validation.
+
+    Returns
+    -------
+    auc : float
+    diagnostics : dict
+        Contains 'train_min', 'train_max', 'val_min', 'val_max' of the
+        (optionally scaled) matrix, and 'effective_gamma' computed from the
+        training matrix that the SVM actually sees.
+    """
     if scaler is None:
         X_train_final, X_val_final = X_train, X_val
     else:
@@ -219,6 +228,20 @@ def rbf_svm_auc(
         X_train_final = scaler.transform(X_train)
         X_val_final = scaler.transform(X_val)
 
+    # Scaled-matrix range diagnostics.
+    diags = {
+        "train_min": float(X_train_final.min()),
+        "train_max": float(X_train_final.max()),
+        "val_min": float(X_val_final.min()),
+        "val_max": float(X_val_final.max()),
+    }
+
+    # Effective RBF gamma: what SVC(gamma='scale') computes internally.
+    n_features = X_train_final.shape[1]
+    var_all = float(X_train_final.var())  # variance over all elements
+    effective_gamma = 1.0 / (n_features * var_all) if var_all > 0 else np.nan
+    diags["effective_gamma"] = effective_gamma
+
     model = SVC(
         kernel="rbf",
         C=1.0,
@@ -227,7 +250,8 @@ def rbf_svm_auc(
     )
     model.fit(X_train_final, y_train)
     scores = model.decision_function(X_val_final)
-    return float(roc_auc_score(y_val, scores))
+    auc = float(roc_auc_score(y_val, scores))
+    return auc, diags
 
 
 def mice_rbf_svm_auc(
@@ -236,13 +260,36 @@ def mice_rbf_svm_auc(
     y_train: np.ndarray,
     y_val: np.ndarray,
     scaler_factory,
-) -> float:
-    """MICE probability pooling: average RBF-SVM decision-function scores across imputations."""
+) -> tuple[float, list[dict]]:
+    """MICE probability pooling: average RBF-SVM decision-function scores across imputations.
+
+    Returns
+    -------
+    auc : float
+    per_draw_diagnostics : list[dict]
+        One dict per MICE draw with train/val min-max range and
+        effective_gamma for that draw's scaled matrix.
+    """
     scores_list = []
+    per_draw_diags = []
     for X_train_m, X_val_m in zip(X_train_list, X_val_list):
         scaler = scaler_factory()
         X_train_final = scaler.fit_transform(X_train_m)
         X_val_final = scaler.transform(X_val_m)
+
+        draw_diags = {
+            "train_min": float(X_train_final.min()),
+            "train_max": float(X_train_final.max()),
+            "val_min": float(X_val_final.min()),
+            "val_max": float(X_val_final.max()),
+        }
+        n_features = X_train_final.shape[1]
+        var_all = float(X_train_final.var())
+        draw_diags["effective_gamma"] = (
+            1.0 / (n_features * var_all) if var_all > 0 else np.nan
+        )
+        per_draw_diags.append(draw_diags)
+
         model = SVC(
             kernel="rbf",
             C=1.0,
@@ -252,7 +299,8 @@ def mice_rbf_svm_auc(
         model.fit(X_train_final, y_train)
         scores_list.append(model.decision_function(X_val_final))
     pooled_scores = np.mean(scores_list, axis=0)
-    return float(roc_auc_score(y_val, pooled_scores))
+    auc = float(roc_auc_score(y_val, pooled_scores))
+    return auc, per_draw_diags
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +515,8 @@ def run_diagnostic() -> None:
     missingness_records: list[dict] = []
     robust_records: list[dict] = []
     auc_records: list[dict] = []
+    scaled_range_records: list[dict] = []
+    gamma_records: list[dict] = []
 
     for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
         X_train = X.iloc[train_idx].copy()
@@ -598,23 +648,30 @@ def run_diagnostic() -> None:
 
             # (c) Sensitivity reruns with RBF-SVM.
             aucs: dict[str, float] = {}
+            cell_diagnostics: dict[str, dict] = {}
 
             # Baseline: Median + RobustScaler.
-            aucs["median_robust"] = rbf_svm_auc(
+            auc_val, diag = rbf_svm_auc(
                 X_train_median, X_val_median, y_train, y_val, scaler=RobustScaler()
             )
+            aucs["median_robust"] = auc_val
+            cell_diagnostics["median_robust"] = {**diag, "imputation": "median", "scaling": "robust"}
 
             # Variant 1: drop Insulin, then Median + RobustScaler.
-            aucs["median_robust_drop_insulin"] = rbf_svm_auc(
+            auc_val, diag = rbf_svm_auc(
                 X_train_median_no_ins,
                 X_val_median_no_ins,
                 y_train,
                 y_val,
                 scaler=RobustScaler(),
             )
+            aucs["median_robust_drop_insulin"] = auc_val
+            cell_diagnostics["median_robust_drop_insulin"] = {
+                **diag, "imputation": "median", "scaling": "robust_no_insulin"
+            }
 
             # Variant 2: Median + RobustScaler with SD fallback for zero-IQR features.
-            aucs["median_robust_sd_fallback"] = rbf_svm_auc(
+            auc_val, diag = rbf_svm_auc(
                 X_train_median,
                 X_val_median,
                 y_train,
@@ -622,16 +679,24 @@ def run_diagnostic() -> None:
                 scaler=RobustScaler(),
                 sd_fallback=True,
             )
+            aucs["median_robust_sd_fallback"] = auc_val
+            cell_diagnostics["median_robust_sd_fallback"] = {
+                **diag, "imputation": "median", "scaling": "robust_sd_fallback"
+            }
 
             # Reference: Mean + RobustScaler.
-            aucs["mean_robust"] = rbf_svm_auc(
+            auc_val, diag = rbf_svm_auc(
                 X_train_mean, X_val_mean, y_train, y_val, scaler=RobustScaler()
             )
+            aucs["mean_robust"] = auc_val
+            cell_diagnostics["mean_robust"] = {**diag, "imputation": "mean", "scaling": "robust"}
 
             # Reference: Median + StandardScaler.
-            aucs["median_standard"] = rbf_svm_auc(
+            auc_val, diag = rbf_svm_auc(
                 X_train_median, X_val_median, y_train, y_val, scaler=StandardScaler()
             )
+            aucs["median_standard"] = auc_val
+            cell_diagnostics["median_standard"] = {**diag, "imputation": "median", "scaling": "standard"}
 
             # Reference: MICE (m=5) + RobustScaler.
             # Use existing CSV if available; otherwise compute from scratch.
@@ -643,23 +708,107 @@ def run_diagnostic() -> None:
                 ]
                 if not existing_row.empty:
                     aucs["mice_robust"] = float(existing_row["auc"].iloc[0])
-                else:
-                    aucs["mice_robust"] = mice_rbf_svm_auc(
+                    # Still need to compute diagnostics for MICE; run but discard AUC.
+                    _, mice_diags_list = mice_rbf_svm_auc(
                         X_train_mice_list,
                         X_val_mice_list,
                         y_train,
                         y_val,
                         scaler_factory=RobustScaler,
                     )
+                    # Store per-draw MICE gamma diagnostics.
+                    for draw_idx, d in enumerate(mice_diags_list, start=1):
+                        gamma_records.append({
+                            "unit_id": unit_id,
+                            "split": split_number,
+                            "mask_id": mask_number,
+                            "condition": "mice_robust",
+                            "imputation": "mice",
+                            "scaling": "robust",
+                            "mice_draw": draw_idx,
+                            **d,
+                        })
+                        scaled_range_records.append({
+                            "unit_id": unit_id,
+                            "split": split_number,
+                            "mask_id": mask_number,
+                            "condition": "mice_robust",
+                            "imputation": "mice",
+                            "scaling": "robust",
+                            "mice_draw": draw_idx,
+                            "train_min": d["train_min"],
+                            "train_max": d["train_max"],
+                            "val_min": d["val_min"],
+                            "val_max": d["val_max"],
+                        })
+                else:
+                    auc_val, mice_diags_list = mice_rbf_svm_auc(
+                        X_train_mice_list,
+                        X_val_mice_list,
+                        y_train,
+                        y_val,
+                        scaler_factory=RobustScaler,
+                    )
+                    aucs["mice_robust"] = auc_val
+                    for draw_idx, d in enumerate(mice_diags_list, start=1):
+                        gamma_records.append({
+                            "unit_id": unit_id,
+                            "split": split_number,
+                            "mask_id": mask_number,
+                            "condition": "mice_robust",
+                            "imputation": "mice",
+                            "scaling": "robust",
+                            "mice_draw": draw_idx,
+                            **d,
+                        })
+                        scaled_range_records.append({
+                            "unit_id": unit_id,
+                            "split": split_number,
+                            "mask_id": mask_number,
+                            "condition": "mice_robust",
+                            "imputation": "mice",
+                            "scaling": "robust",
+                            "mice_draw": draw_idx,
+                            "train_min": d["train_min"],
+                            "train_max": d["train_max"],
+                            "val_min": d["val_min"],
+                            "val_max": d["val_max"],
+                        })
             else:
-                aucs["mice_robust"] = mice_rbf_svm_auc(
+                auc_val, mice_diags_list = mice_rbf_svm_auc(
                     X_train_mice_list,
                     X_val_mice_list,
                     y_train,
                     y_val,
                     scaler_factory=RobustScaler,
                 )
+                aucs["mice_robust"] = auc_val
+                for draw_idx, d in enumerate(mice_diags_list, start=1):
+                    gamma_records.append({
+                        "unit_id": unit_id,
+                        "split": split_number,
+                        "mask_id": mask_number,
+                        "condition": "mice_robust",
+                        "imputation": "mice",
+                        "scaling": "robust",
+                        "mice_draw": draw_idx,
+                        **d,
+                    })
+                    scaled_range_records.append({
+                        "unit_id": unit_id,
+                        "split": split_number,
+                        "mask_id": mask_number,
+                        "condition": "mice_robust",
+                        "imputation": "mice",
+                        "scaling": "robust",
+                        "mice_draw": draw_idx,
+                        "train_min": d["train_min"],
+                        "train_max": d["train_max"],
+                        "val_min": d["val_min"],
+                        "val_max": d["val_max"],
+                    })
 
+            # Log AUCs.
             for condition_name, auc in aucs.items():
                 auc_records.append(
                     {
@@ -671,6 +820,32 @@ def run_diagnostic() -> None:
                     }
                 )
 
+            # Log scaled-range and gamma diagnostics for non-MICE conditions.
+            for cond_name, diags in cell_diagnostics.items():
+                scaled_range_records.append({
+                    "unit_id": unit_id,
+                    "split": split_number,
+                    "mask_id": mask_number,
+                    "condition": cond_name,
+                    "imputation": diags["imputation"],
+                    "scaling": diags["scaling"],
+                    "mice_draw": np.nan,
+                    "train_min": diags["train_min"],
+                    "train_max": diags["train_max"],
+                    "val_min": diags["val_min"],
+                    "val_max": diags["val_max"],
+                })
+                gamma_records.append({
+                    "unit_id": unit_id,
+                    "split": split_number,
+                    "mask_id": mask_number,
+                    "condition": cond_name,
+                    "imputation": diags["imputation"],
+                    "scaling": diags["scaling"],
+                    "mice_draw": np.nan,
+                    "effective_gamma": diags["effective_gamma"],
+                })
+
         print(f"Completed split {split_number}/{len(cv_splits)}")
 
     # -----------------------------------------------------------------------
@@ -679,6 +854,8 @@ def run_diagnostic() -> None:
     missingness_df = pd.DataFrame(missingness_records)
     robust_df = pd.DataFrame(robust_records)
     auc_df = pd.DataFrame(auc_records)
+    scaled_range_df = pd.DataFrame(scaled_range_records)
+    gamma_df = pd.DataFrame(gamma_records)
 
     # (a) Missingness summary.
     feature_missingness_summary = summarise_missingness(missingness_df)
@@ -732,6 +909,12 @@ def run_diagnostic() -> None:
     contrasts.to_csv(
         DIAG_DIR / "rbf_svm_sensitivity_contrasts.csv", index=False
     )
+    scaled_range_df.to_csv(
+        DIAG_DIR / "scaled_matrix_ranges.csv", index=False
+    )
+    gamma_df.to_csv(
+        DIAG_DIR / "effective_rbf_gamma.csv", index=False
+    )
 
     # JSON outputs.
     def to_json(df: pd.DataFrame, path: Path) -> None:
@@ -743,6 +926,8 @@ def run_diagnostic() -> None:
     to_json(robust_zero_iqr_unit_summary, DIAG_DIR / "robust_scaler_zero_iqr_unit_summary.json")
     to_json(auc_summary, DIAG_DIR / "rbf_svm_sensitivity_auc_summary.json")
     to_json(contrasts, DIAG_DIR / "rbf_svm_sensitivity_contrasts.json")
+    to_json(scaled_range_df, DIAG_DIR / "scaled_matrix_ranges.json")
+    to_json(gamma_df, DIAG_DIR / "effective_rbf_gamma.json")
 
     # -----------------------------------------------------------------------
     # PRINT MARKDOWN REPORT
@@ -856,6 +1041,92 @@ def run_diagnostic() -> None:
         "and RobustScaler's zero-IQR fallback. Both proposed fixes move AUC back toward ~0.80, "
         "but MICE-based imputation is the only condition that clearly restores performance.\n"
     )
+
+    # (e) Scaled-matrix range diagnostics.
+    report_lines.append("## (e) Scaled-matrix range per cell (min–max of X_train / X_val)\n")
+    if not scaled_range_df.empty:
+        range_summary = (
+            scaled_range_df.groupby(["condition", "imputation", "scaling"], dropna=False)
+            .agg(
+                n_cells=("unit_id", "count"),
+                train_min_mean=("train_min", "mean"),
+                train_max_mean=("train_max", "mean"),
+                val_min_mean=("val_min", "mean"),
+                val_max_mean=("val_max", "mean"),
+            )
+            .reset_index()
+            .round(4)
+        )
+        # Compute train and val ranges.
+        range_summary["train_range"] = (
+            range_summary["train_max_mean"] - range_summary["train_min_mean"]
+        )
+        range_summary["val_range"] = (
+            range_summary["val_max_mean"] - range_summary["val_min_mean"]
+        )
+        report_lines.append(
+            df_to_markdown(
+                range_summary[
+                    ["condition", "imputation", "scaling",
+                     "train_min_mean", "train_max_mean", "train_range",
+                     "val_min_mean", "val_max_mean", "val_range", "n_cells"]
+                ],
+                float_fmt=".4f",
+            )
+        )
+        report_lines.append("")
+        report_lines.append(
+            "Values are averaged across all 75 split-mask units (MICE: per-draw averages pooled).  "
+            "A large `train_range` indicates that after imputation + scaling, features still span "
+            "a wide numeric interval, which directly affects the RBF kernel bandwidth.\n"
+        )
+
+    # (f) Effective RBF gamma diagnostics.
+    report_lines.append("## (f) Effective RBF kernel gamma per cell\n")
+    report_lines.append(
+        "`gamma_effective = 1 / (n_features * var(X_train_scaled))`, i.e. what "
+        "`SVC(gamma='scale')` actually uses internally.  Larger variance in the "
+        "scaled matrix → smaller gamma → wider RBF basis function.\n"
+    )
+    if not gamma_df.empty:
+        gamma_summary = (
+            gamma_df.groupby(["condition", "imputation", "scaling"], dropna=False)
+            .agg(
+                n_cells=("unit_id", "count"),
+                gamma_mean=("effective_gamma", "mean"),
+                gamma_sd=("effective_gamma", "std"),
+                gamma_min=("effective_gamma", "min"),
+                gamma_max=("effective_gamma", "max"),
+            )
+            .reset_index()
+        )
+        gamma_summary["gamma_mean"] = gamma_summary["gamma_mean"].astype(float).round(6)
+        gamma_summary["gamma_sd"] = gamma_summary["gamma_sd"].astype(float).round(6)
+        gamma_summary["gamma_min"] = gamma_summary["gamma_min"].astype(float).round(6)
+        gamma_summary["gamma_max"] = gamma_summary["gamma_max"].astype(float).round(6)
+        report_lines.append(
+            df_to_markdown(
+                gamma_summary[
+                    ["condition", "imputation", "scaling",
+                     "gamma_mean", "gamma_sd", "gamma_min", "gamma_max", "n_cells"]
+                ],
+                float_fmt=".6f",
+            )
+        )
+        report_lines.append("")
+
+        # Highlight Mean/Median/MICE comparison for Robust scaling specifically.
+        for imp in ["mean", "median", "mice"]:
+            cond = f"{imp}_robust" if imp != "mice" else "mice_robust"
+            row = gamma_summary[
+                gamma_summary["condition"].str.contains(cond, na=False)
+            ]
+            if not row.empty:
+                gm = float(row["gamma_mean"].iloc[0])
+                gs = float(row["gamma_sd"].iloc[0])
+                report_lines.append(
+                    f"- **{imp}+Robust:** γ̄ = {gm:.6f} (SD = {gs:.6f})\n"
+                )
 
     report_text = "\n".join(report_lines)
     (DIAG_DIR / "diagnostic_report.md").write_text(report_text, encoding="utf-8")
