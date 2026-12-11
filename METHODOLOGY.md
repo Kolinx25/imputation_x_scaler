@@ -7,7 +7,7 @@ This document reconstructs the study methodology from the scripts in `scripts/` 
 | Dataset | Source file | N | Predictors | Outcome | Missingness |
 |---------|-------------|---|------------|---------|-------------|
 | Wisconsin Diagnostic Breast Cancer (WDBC) | `wdbc.data` | 569 | 30 real-valued nuclear features | Diagnosis (M=1, B=0) | Complete; missingness is simulated |
-| Pima Indians Diabetes | `pima-indians-diabetes.csv` | 768 | 8 clinical features | Diabetes onset (0/1) | Zero-coded values in Glucose, BloodPressure, SkinThickness, Insulin and BMI treated as missing; additional MAR missingness is simulated |
+| Pima Indians Diabetes | `pima-indians-diabetes.csv` | 767 | 8 clinical features | Diabetes onset (0/1) | Zero-coded values in Glucose, BloodPressure, SkinThickness, Insulin and BMI treated as missing; additional MAR missingness is simulated |
 
 ### Pima zero-coding policy
 Zero values in `Glucose`, `BloodPressure`, `SkinThickness`, `Insulin` and `BMI` are recoded to `NaN` before analysis. Zero is retained for `Pregnancies`, `DiabetesPedigreeFunction` and `Age`. This is stated explicitly in the code because the raw CSV uses zeros as placeholders for missing physiological measurements.
