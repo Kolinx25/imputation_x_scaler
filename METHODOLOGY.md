@@ -9,6 +9,12 @@ This document reconstructs the study methodology from the scripts in `scripts/` 
 | Wisconsin Diagnostic Breast Cancer (WDBC) | `wdbc.data` | 569 | 30 real-valued nuclear features | Diagnosis (M=1, B=0) | Complete; missingness is simulated |
 | Pima Indians Diabetes | `pima-indians-diabetes.csv` | 767 | 8 clinical features | Diabetes onset (0/1) | Zero-coded values in Glucose, BloodPressure, SkinThickness, Insulin and BMI treated as missing; additional MAR missingness is simulated |
 
+### Dataset provenance
+
+- **Wisconsin Diagnostic Breast Cancer (WDBC):** UCI Machine Learning Repository, dataset ID 17, DOI [10.24432/C5DW2B](https://doi.org/10.24432/C5DW2B). The original dataset was donated on November 1, 1995; the underlying data were collected in 1993. It is also available through scikit-learn and Kaggle distributions.
+- **Pima Indians Diabetes:** Active canonical mirrors include Kaggle's Pima Indians Diabetes Database, OpenML dataset 37 (`diabetes`), and OpenML dataset 43582. The legacy UCI page is [Pima Indians Diabetes](https://archive.ics.uci.edu/ml/datasets/pima+indians+diabetes), which is archived/inactive.
+- **Download dates:** Not recorded.
+
 ### Pima zero-coding policy
 Zero values in `Glucose`, `BloodPressure`, `SkinThickness`, `Insulin` and `BMI` are recoded to `NaN` before analysis. Zero is retained for `Pregnancies`, `DiabetesPedigreeFunction` and `Age`. This is stated explicitly in the code because the raw CSV uses zeros as placeholders for missing physiological measurements.
 
