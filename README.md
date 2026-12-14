@@ -22,18 +22,25 @@ You need Python and pip installed. From the project folder, install the pinned d
 python -m pip install -r requirements.txt
 ```
 
-Run an experiment with:
+Run the full analysis workflow from the project folder, in order:
 
 ```bash
-python scripts/run_pima_mar20_all_classifiers.py
-python scripts/run_wisconsin_mar20_all_classifiers.py
+python scripts/01_setup_and_explore.py
+python scripts/02_run_experiments.py
+python scripts/03_summarize_tables.py
+python scripts/04_diagnostics_and_sensitivity.py
+python scripts/05_external_validation_and_table8.py
 ```
 
-These scripts run the experiments for their respective datasets. They may take a while because they fit many models across repeated data splits. The Pima script also accepts `--analysis-only` to skip model training and analyze existing multi-rate results:
+The workflow runs setup, experiments, summaries, diagnostics, and external validation in sequence. Experiment and diagnostic stages may take a while because they fit models across repeated data splits.
+
+For a quick, representative CSV smoke run, use:
 
 ```bash
-python scripts/run_pima_mar20_all_classifiers.py --analysis-only
+python scripts/run_fast_3_csvs.py
 ```
+
+This fast run is not a substitute for the full analyses: it uses representative split/mask results and writes to result paths also used by full exports.
 
 ## Where things are
 
