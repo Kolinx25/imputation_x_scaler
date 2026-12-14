@@ -15,25 +15,27 @@ This document reconstructs the study methodology from the scripts in `scripts/` 
 - **Pima Indians Diabetes:** Active canonical mirrors include Kaggle's Pima Indians Diabetes Database, OpenML dataset 37 (`diabetes`), and OpenML dataset 43582. The legacy UCI page is [Pima Indians Diabetes](https://archive.ics.uci.edu/ml/datasets/pima+indians+diabetes), which is archived/inactive.
 - **Download dates:** Not recorded.
 
+> Note: `data/raw/pima-indians-diabetes.csv` contains 768 lines total (1 header row + 767 observations; the first record of the standard 768-row UCI Pima release is absent). All Pima scripts analyze N = 767 observations.
+
 ### Pima zero-coding policy
 Zero values in `Glucose`, `BloodPressure`, `SkinThickness`, `Insulin` and `BMI` are recoded to `NaN` before analysis. Zero is retained for `Pregnancies`, `DiabetesPedigreeFunction` and `Age`. This is stated explicitly in the code because the raw CSV uses zeros as placeholders for missing physiological measurements.
 
 ## 2. Experimental design
 
-The study uses a fully crossed factorial design:
+The final 20%-MAR analysis uses a fully crossed factorial design:
 
-- **Imputation**: mean (single), median (single), MICE with probability pooling (`mice` label in code; M=5)
+- **Imputation**: mean (single), median (single), deterministic iterative single imputation (`iterative_single`), and MICE with probability pooling (`mice`; M=5)
 - **Scaling**: none, StandardScaler, RobustScaler
 - **Classifier**: logistic regression, random forest, RBF-SVM
 
-This yields **3 × 3 × 3 = 27 conditions** per evaluation unit.
+This yields **4 × 3 × 3 = 36 conditions** per evaluation unit.
 
 Cross-validation:
 - `RepeatedStratifiedKFold(n_splits=5, n_repeats=5)` → 25 CV splits
 - For each split, **3 matched MAR masks** are generated (`MASK_SEEDS = [3001, 3002, 3003]`)
 - One split + one mask = one **evaluation unit**
 - Total units: 25 splits × 3 masks = **75 units**
-- Total evaluations: 75 units × 27 conditions = **2,025 per dataset**
+- Total evaluations: 75 units × 36 conditions = **2,700 per dataset**
 
 The same unit structure is used for both Wisconsin and Pima.
 
@@ -64,7 +66,7 @@ For Pima, the **existing zero-coded missing values** and the **simulated MAR mis
 
 ## 4. Imputation methods
 
-Three imputation strategies are compared.
+Four imputation strategies are compared.
 
 ### 4.1 Mean imputation
 ```python
@@ -101,6 +103,21 @@ This is full MICE, implemented with scikit-learn’s experimental `IterativeImpu
 
 Therefore, the `mice` condition is now genuine **multiple imputation by chained equations with probability pooling**.
 
+### 4.4 Deterministic iterative single imputation
+The `iterative_single` condition uses one scikit-learn `IterativeImputer` completion per train–validation split:
+
+```python
+IterativeImputer(
+    random_state=SEED_IMPUTE,
+    max_iter=40,
+    tol=1e-3,
+    sample_posterior=False,
+    initial_strategy="median",
+)
+```
+
+For Pima, `skip_complete=False` is also set. The default Bayesian ridge estimator iteratively predicts missing feature values; with `sample_posterior=False`, this is a single deterministic completion, not multiple imputation. The imputer is fit on the training fold and applied to the validation fold, then evaluated with the same scaling and classifier conditions as the other methods.
+
 ### Imputation leakage control
 Each imputer is fit on the training fold only and applied to the validation fold:
 
@@ -136,10 +153,11 @@ All classifiers use a shared `SEED_MODEL` for reproducibility.
 
 ## 7. Outcome measures
 
-- **Primary**: ROC-AUC
-- **Secondary**: F1 score
+- **Discrimination**: ROC-AUC and PR-AUC (average precision), computed from continuous validation scores for all classifiers.
+- **Thresholded classification**: F1 score, using a 0.50 threshold for probability outputs and a 0.0 threshold for RBF-SVM decision scores.
+- **Calibration**: Brier score, log loss, calibration slope, calibration intercept, and fixed-slope calibration intercept for probability-producing classifiers (logistic regression and random forest). Calibration metrics are not calculated for RBF-SVM, which supplies decision scores rather than probabilities.
 
-The factorial analysis is performed on ROC-AUC.
+The factorial analysis is performed on ROC-AUC. PR-AUC and calibration metrics are reported in supplementary summaries and the Table 8 analysis.
 
 ## 8. Statistical analysis
 
@@ -166,6 +184,10 @@ Within each split-mask unit, AUC is averaged over the irrelevant factors, and pa
 1. **Pima excluding Insulin** (`pima_excluding_insulin.py`): Re-runs the full Pima experiment after dropping `Insulin`, to test whether findings are driven by the heavily zero-coded Insulin variable.
 2. **Artefact diagnostics** (`pima_artefact_diagnostics.py`): Examines Insulin IQR after mean vs. median imputation and the resulting RobustScaler scale factors.
 3. **Original vs. no-Insulin comparison** (`pima_compare_original_vs_no_insulin.py`): Compares condition means and Wald tests between the full Pima analysis and the no-Insulin analysis.
+4. **Multi-rate MAR summaries (Table 7)**: Summarize ROC-AUC by dataset, MAR rate, classifier, imputation, and scaling using the corresponding repeated-CV results.
+5. **PR-AUC supplementary tables (Tables S1–S2)**: Report condition-level PR-AUC summaries for Wisconsin and Pima, including full and compact formats.
+6. **PR-AUC and calibration at 20% MAR (Table 8)**: Evaluate all four imputation methods across the 75 split-mask units, three scalings, and three classifiers. Calibration summaries include only probability-producing classifiers.
+7. **Pima imputation diagnostics**: For `iterative_single` at 20% MAR, imputation error (RMSE, MAE, and NRMSE) is calculated on artificially masked validation values; pre-existing zero-coded missing values are excluded from evaluation. NRMSE is normalized by the feature's training-fold standard deviation. RobustScaler diagnostics record the frequency of zero-IQR features across training-fold imputations.
 
 ## 10. Seeds and reproducibility
 
