@@ -13,6 +13,10 @@ Design per rate:
     × 75 units = 8100 evaluations per rate
     → 24 300 total across 3 rates
 
+Parallelization:
+    Split-mask units within each rate are dispatched via joblib.Parallel(n_jobs=-1).
+    Each worker processes one unit independently (all imputations × scalings × classifiers).
+
 Outputs (results/multi_rate_mar/wbcd/):
     wisconsin_mar{rate_pct}_all_classifiers.csv   — raw results per rate
     imputation_accuracy_mar{rate_pct}.csv            — imputation RMSE/NRMSE per rate
@@ -28,6 +32,7 @@ from __future__ import annotations
 from pathlib import Path
 import warnings
 import time
+from functools import reduce
 
 import numpy as np
 import pandas as pd
@@ -36,16 +41,17 @@ from scipy.optimize import brentq
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import SimpleImputer, IterativeImputer
 from sklearn.preprocessing import StandardScaler, RobustScaler
-from sklearn.metrics import (
-    roc_auc_score,
-    average_precision_score,
-    brier_score_loss,
-    log_loss,
-)
 from sklearn.model_selection import RepeatedStratifiedKFold
 from sklearn.svm import SVC
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression as LogRegCalibrator
+from sklearn.linear_model import LogisticRegression
+from joblib import Parallel, delayed
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in __import__("sys").path:
+    __import__("sys").path.insert(0, str(SCRIPT_DIR))
+
+from calibration_metrics import compute_classification_metrics
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -65,8 +71,8 @@ MAR_BETA = 0.8
 N_INCOMPLETE_PREDICTORS = 10
 MASK_SEEDS = [3001, 3002, 3003]
 N_MICE_IMPUTATIONS = 5
+N_JOBS = -1  # parallelize across all CPU cores
 
-# 4 imputation methods (Reviewer 5: added iterative_single).
 IMPUTATIONS = ["mean", "median", "iterative_single", "mice"]
 SCALINGS = ["none", "standard", "robust"]
 CLASSIFIERS = ["logistic_regression", "random_forest", "rbf_svm"]
@@ -125,7 +131,7 @@ print("Missingness targets:", incomplete_predictors)
 
 
 # =====================================================================
-# HELPERS
+# HELPERS (pure functions, safe for pickling in joblib)
 # =====================================================================
 def standardize_driver(train_d, val_d):
     m, s = train_d.mean(), train_d.std(ddof=1)
@@ -161,11 +167,11 @@ def make_imputer(method):
             random_state=SEED_IMPUTE,
             max_iter=40,
             tol=1e-3,
-            sample_posterior=False,     # single imputation: no posterior draw
+            sample_posterior=False,
             initial_strategy="median",
         )
     if method == "mice":
-        return None  # handled separately via make_mice_imputers
+        return None
     raise ValueError(f"Unknown imputation: {method}")
 
 
@@ -214,11 +220,10 @@ def evaluate_imputation_accuracy(X_val_imp, X_val_gt, val_mask, features, X_trai
         g, i = gt[midx], imp[midx]
         err = i - g
         rmse = float(np.sqrt((err ** 2).mean()))
-        mae = float(np.abs(err).mean())
         tsd = float(X_train[feat].std(ddof=1))
         records.append({
             "feature": feat, "n_masked": len(midx),
-            "rmse": round(rmse, 6), "mae": round(mae, 6),
+            "rmse": round(rmse, 6),
             "nrmse": round(rmse / tsd if tsd > 1e-12 else np.nan, 6),
         })
     return records
@@ -241,177 +246,205 @@ def audit_zero_iqr(scaler, X_imp, features):
 
 
 # =====================================================================
-# MAIN LOOP: rates → splits → masks → imputations → scalers → classifiers
+# PER-UNIT WORKER (called by joblib Parallel)
+# =====================================================================
+def process_unit(
+    split_number,
+    train_idx,
+    val_idx,
+    X_array,
+    y_array,
+    X_df,
+    target_missing_rate,
+    incomplete_preds,
+    mar_driver_col,
+):
+    """Process one (split, mask) unit → returns (results, accuracy, zero_iqr, cal)."""
+
+    X_train_df = X_df.iloc[train_idx].copy()
+    X_val_df = X_df.iloc[val_idx].copy()
+    y_train = y_array[train_idx]
+    y_val = y_array[val_idx]
+
+    # Calibrate MAR intercept.
+    train_z, val_z = standardize_driver(X_train_df[mar_driver_col], X_val_df[mar_driver_col])
+    alpha = calibrate_intercept(train_z, beta=MAR_BETA, target=target_missing_rate)
+    train_prob = expit(alpha + MAR_BETA * train_z).to_numpy()
+    val_prob = expit(alpha + MAR_BETA * val_z).to_numpy()
+
+    unit_results: list[dict] = []
+    unit_accuracy: list[dict] = []
+    unit_zero_iqr: list[dict] = []
+    unit_cal: list[dict] = []
+
+    for mask_number, mask_seed in enumerate(MASK_SEEDS, start=1):
+        train_seed = mask_seed + split_number * 1000
+        val_seed = train_seed + 100
+
+        train_mask = generate_mask(X_train_df.index, train_prob, incomplete_preds, train_seed)
+        val_mask = generate_mask(X_val_df.index, val_prob, incomplete_preds, val_seed)
+
+        X_train_mar = apply_miss(X_train_df, train_mask)
+        X_val_mar = apply_miss(X_val_df, val_mask)
+
+        unit_id = f"split_{split_number}_mask_{mask_number}"
+
+        # ---- Imputation loop ----
+        for imp_name in IMPUTATIONS:
+            if imp_name == "mice":
+                mice_imps = make_mice_imputers(N_MICE_IMPUTATIONS)
+                X_train_list = [imp.fit_transform(X_train_mar) for imp in mice_imps]
+                X_val_list = [imp.transform(X_val_mar) for imp in mice_imps]
+                X_val_mice_mean = np.mean(X_val_list, axis=0)
+                for r in evaluate_imputation_accuracy(
+                    X_val_mice_mean, X_val_df, val_mask, incomplete_preds, X_train_df
+                ):
+                    r.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
+                             imputation="mice", mar_rate=target_missing_rate)
+                    unit_accuracy.append(r)
+            else:
+                imp = make_imputer(imp_name)
+                X_train_imp = imp.fit_transform(X_train_mar)
+                X_val_imp = imp.transform(X_val_mar)
+
+                if imp_name in ("median", "mean"):
+                    rs_audit = RobustScaler().fit(X_train_imp)
+                    for zr in audit_zero_iqr(rs_audit, X_train_imp, incomplete_preds):
+                        zr.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
+                                 imputation=imp_name, mar_rate=target_missing_rate)
+                        unit_zero_iqr.append(zr)
+
+                for r in evaluate_imputation_accuracy(
+                    X_val_imp, X_val_df, val_mask, incomplete_preds, X_train_df
+                ):
+                    r.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
+                             imputation=imp_name, mar_rate=target_missing_rate)
+                    unit_accuracy.append(r)
+
+            # ---- Scaling × Classifier loop ----
+            for scaler_name in SCALINGS:
+                for clf_name in CLASSIFIERS:
+                    if imp_name == "mice":
+                        score_list = []
+                        uses_prob = False
+                        model_for_cal = None
+                        for m in range(N_MICE_IMPUTATIONS):
+                            scaler = make_scaler(scaler_name)
+                            Xt_f = X_train_list[m] if scaler is None else scaler.fit_transform(X_train_list[m])
+                            Xv_f = X_val_list[m] if scaler is None else scaler.transform(X_val_list[m])
+                            model = make_classifier(clf_name)
+                            model.fit(Xt_f, y_train)
+                            if hasattr(model, "predict_proba"):
+                                score_list.append(model.predict_proba(Xv_f)[:, 1])
+                                uses_prob = True
+                                model_for_cal = model
+                            else:
+                                score_list.append(model.decision_function(Xv_f))
+                                uses_prob = False
+                        scores = np.mean(score_list, axis=0)
+                    else:
+                        imp_for_this = make_imputer(imp_name)
+                        X_train_imp = imp_for_this.fit_transform(X_train_mar)
+                        X_val_imp = imp_for_this.transform(X_val_mar)
+
+                        scaler = make_scaler(scaler_name)
+                        Xt_f = X_train_imp if scaler is None else scaler.fit_transform(X_train_imp)
+                        Xv_f = X_val_imp if scaler is None else scaler.transform(X_val_imp)
+                        model = make_classifier(clf_name)
+                        model.fit(Xt_f, y_train)
+                        if hasattr(model, "predict_proba"):
+                            scores = model.predict_proba(Xv_f)[:, 1]
+                            uses_prob = True
+                        else:
+                            scores = model.decision_function(Xv_f)
+                            uses_prob = False
+                        model_for_cal = model
+
+                    # Compute all metrics via shared module.
+                    metrics = compute_classification_metrics(
+                        y_val, scores, is_probability=uses_prob
+                    )
+
+                    unit_results.append({
+                        "dataset": "Wisconsin",
+                        "mar_rate": target_missing_rate,
+                        "split": split_number,
+                        "mask_id": mask_number,
+                        "mask_seed": mask_seed,
+                        "unit_id": unit_id,
+                        "imputation": imp_name,
+                        "scaling": scaler_name,
+                        "classifier": clf_name,
+                        "auc": metrics["roc_auc"],
+                        "pr_auc": metrics["pr_auc"],
+                        "train_missing_rate": float(train_mask.to_numpy().mean()),
+                        "val_missing_rate": float(val_mask.to_numpy().mean()),
+                    })
+
+                    # Calibration only for probability-emitting classifiers.
+                    if uses_prob:
+                        unit_cal.append({
+                            "dataset": "Wisconsin",
+                            "mar_rate": target_missing_rate,
+                            "split": split_number,
+                            "mask_id": mask_number,
+                            "unit_id": unit_id,
+                            "imputation": imp_name,
+                            "scaling": scaler_name,
+                            "classifier": clf_name,
+                            "brier_score": metrics["brier_score"],
+                            "log_loss": metrics["log_loss"],
+                            "calibration_slope": metrics["calibration_slope"],
+                            "calibration_intercept": metrics["calibration_intercept"],
+                            "calibration_intercept_fixed_slope": metrics["calibration_intercept_fixed_slope"],
+                        })
+
+    return unit_results, unit_accuracy, unit_zero_iqr, unit_cal
+
+
+# =====================================================================
+# MAIN LOOP: rates → parallel units
 # =====================================================================
 all_results: list[dict] = []
 all_accuracy: list[dict] = []
 all_zero_iqr: list[dict] = []
 all_cal: list[dict] = []
 
+# Pre-extract numpy arrays for fast pickling in workers.
+X_np = X.to_numpy(dtype=float)
+y_np = y.to_numpy(dtype=int)
+
 grand_start = time.time()
 
 for TARGET_MISSING_RATE in MAR_RATES:
     rate_pct = int(TARGET_MISSING_RATE * 100)
-    rate_label = f"mar{rate_pct}"
     print(f"\n{'='*72}")
     print(f"RATE: {rate_pct}% MAR missingness")
     print(f"{'='*72}")
     t0 = time.time()
 
+    # Build task list: one entry per (split, train_idx, val_idx).
+    tasks = [
+        (sn, ti, vi, X_np, y_np, X, TARGET_MISSING_RATE, incomplete_predictors, MAR_DRIVER)
+        for sn, (ti, vi) in enumerate(cv_splits, start=1)
+    ]
+
+    # Dispatch all 25 split-mask units in parallel.
+    raw_outputs = Parallel(n_jobs=N_JOBS, verbose=5)(
+        delayed(process_unit)(*task) for task in tasks
+    )
+
+    # Flatten results.
     rate_results: list[dict] = []
     rate_accuracy: list[dict] = []
     rate_zero_iqr: list[dict] = []
     rate_cal: list[dict] = []
 
-    for split_number, (train_idx, val_idx) in enumerate(cv_splits, start=1):
-        X_train = X.iloc[train_idx].copy()
-        X_val = X.iloc[val_idx].copy()
-        y_train = y.iloc[train_idx].to_numpy()
-        y_val = y.iloc[val_idx].to_numpy()
-
-        # Calibrate MAR intercept for THIS target rate.
-        train_z, val_z = standardize_driver(X_train[MAR_DRIVER], X_val[MAR_DRIVER])
-        alpha = calibrate_intercept(train_z, beta=MAR_BETA, target=TARGET_MISSING_RATE)
-        train_prob = expit(alpha + MAR_BETA * train_z)
-        val_prob = expit(alpha + MAR_BETA * val_z)
-
-        for mask_number, mask_seed in enumerate(MASK_SEEDS, start=1):
-            train_seed = mask_seed + split_number * 1000
-            val_seed = train_seed + 100
-
-            train_mask = generate_mask(X_train.index, train_prob, incomplete_predictors, train_seed)
-            val_mask = generate_mask(X_val.index, val_prob, incomplete_predictors, val_seed)
-
-            X_train_mar = apply_miss(X_train, train_mask)
-            X_val_mar = apply_miss(X_val, val_mask)
-
-            unit_id = f"split_{split_number}_mask_{mask_number}"
-
-            # ---- Imputation loop ----
-            for imp_name in IMPUTATIONS:
-                if imp_name == "mice":
-                    mice_imps = make_mice_imputers(N_MICE_IMPUTATIONS)
-                    X_train_list = [imp.fit_transform(X_train_mar) for imp in mice_imps]
-                    X_val_list = [imp.transform(X_val_mar) for imp in mice_imps]
-                    # Imputation accuracy (mean of draws).
-                    X_val_mice_mean = np.mean(X_val_list, axis=0)
-                    for r in evaluate_imputation_accuracy(
-                        X_val_mice_mean, X_val, val_mask, incomplete_predictors, X_train
-                    ):
-                        r.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
-                                 imputation="mice", mar_rate=TARGET_MISSING_RATE)
-                        rate_accuracy.append(r)
-                else:
-                    imp = make_imputer(imp_name)
-                    X_train_imp = imp.fit_transform(X_train_mar)
-                    X_val_imp = imp.transform(X_val_mar)
-
-                    # Zero-IQR audit under RobustScaler (for diagnostic).
-                    if imp_name in ("median", "mean"):
-                        rs_audit = RobustScaler().fit(X_train_imp)
-                        for zr in audit_zero_iqr(rs_audit, X_train_imp, incomplete_predictors):
-                            zr.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
-                                     imputation=imp_name, mar_rate=TARGET_MISSING_RATE)
-                            rate_zero_iqr.append(zr)
-
-                    # Imputation accuracy.
-                    for r in evaluate_imputation_accuracy(
-                        X_val_imp, X_val, val_mask, incomplete_predictors, X_train
-                    ):
-                        r.update(unit_id=unit_id, split=split_number, mask_id=mask_number,
-                                 imputation=imp_name, mar_rate=TARGET_MISSING_RATE)
-                        rate_accuracy.append(r)
-
-                # ---- Scaling × Classifier loop ----
-                for scaler_name in SCALINGS:
-                    for clf_name in CLASSIFIERS:
-                        if imp_name == "mice":
-                            score_list = []
-                            for m in range(N_MICE_IMPUTATIONS):
-                                scaler = make_scaler(scaler_name)
-                                Xt_f = X_train_list[m] if scaler is None else scaler.fit_transform(X_train_list[m])
-                                Xv_f = X_val_list[m] if scaler is None else scaler.transform(X_val_list[m])
-                                model = make_classifier(clf_name)
-                                model.fit(Xt_f, y_train)
-                                if hasattr(model, "predict_proba"):
-                                    score_list.append(model.predict_proba(Xv_f)[:, 1])
-                                    uses_prob = True
-                                else:
-                                    score_list.append(model.decision_function(Xv_f))
-                                    uses_prob = False
-                            scores = np.mean(score_list, axis=0)
-                            thresh = 0.50 if uses_prob else 0.0
-                        else:
-                            imp_for_this = make_imputer(imp_name)
-                            X_train_imp = imp_for_this.fit_transform(X_train_mar)
-                            X_val_imp = imp_for_this.transform(X_val_mar)
-
-                            scaler = make_scaler(scaler_name)
-                            Xt_f = X_train_imp if scaler is None else scaler.fit_transform(X_train_imp)
-                            Xv_f = X_val_imp if scaler is None else scaler.transform(X_val_imp)
-                            model = make_classifier(clf_name)
-                            model.fit(Xt_f, y_train)
-                            if hasattr(model, "predict_proba"):
-                                scores = model.predict_proba(Xv_f)[:, 1]
-                                thresh = 0.50
-                            else:
-                                scores = model.decision_function(Xv_f)
-                                thresh = 0.0
-
-                        auc_val = roc_auc_score(y_val, scores)
-                        pr_auc_val = average_precision_score(y_val, scores)
-
-                        rate_results.append({
-                            "dataset": "Wisconsin",
-                            "mar_rate": TARGET_MISSING_RATE,
-                            "split": split_number,
-                            "mask_id": mask_number,
-                            "mask_seed": mask_seed,
-                            "unit_id": unit_id,
-                            "imputation": imp_name,
-                            "scaling": scaler_name,
-                            "classifier": clf_name,
-                            "auc": auc_val,
-                            "pr_auc": pr_auc_val,
-                            "train_missing_rate": float(train_mask.to_numpy().mean()),
-                            "val_missing_rate": float(val_mask.to_numpy().mean()),
-                        })
-
-                        # Calibration metrics for probability-emitting classifiers (LR, RF).
-                        if hasattr(model, "predict_proba"):
-                            p_hat = scores  # scores are already predict_proba[:, 1]
-                            brier = brier_score_loss(y_val, p_hat)
-                            ll = log_loss(y_val, np.clip(p_hat, 1e-15, 1.0 - 1e-15))
-                            # Calibration slope & intercept via logistic regression of y on logit(p_hat).
-                            p_clipped = np.clip(p_hat, 1e-6, 1.0 - 1e-6)
-                            logit_p = np.log(p_clipped / (1.0 - p_clipped))
-                            cal_model = LogRegCalibrator(fit_intercept=True, solver="lbfgs", max_iter=1000)
-                            cal_model.fit(logit_p.reshape(-1, 1), y_train)
-                            cal_slope = float(cal_model.coef_[0, 0])
-                            cal_intercept = float(cal_model.intercept_[0])
-                            # Intercept with slope fixed to 1: fit y_val ~ 1*logit(p) via OLS.
-                            from sklearn.linear_model import LinearRegression
-                            lr_fixed = LinearRegression(fit_intercept=True)
-                            lr_fixed.fit(logit_p.reshape(-1, 1), y_val)
-                            cal_intercept_fixed_slope = float(lr_fixed.intercept_)
-
-                            rate_cal.append({
-                                "dataset": "Wisconsin",
-                                "mar_rate": TARGET_MISSING_RATE,
-                                "split": split_number,
-                                "mask_id": mask_number,
-                                "unit_id": unit_id,
-                                "imputation": imp_name,
-                                "scaling": scaler_name,
-                                "classifier": clf_name,
-                                "brier_score": brier,
-                                "log_loss": ll,
-                                "calibration_slope": cal_slope,
-                                "calibration_intercept": cal_intercept,
-                                "calibration_intercept_fixed_slope": cal_intercept_fixed_slope,
-                            })
-
-        print(f"  [{rate_pct}%] Split {split_number}/{len(cv_splits)}")
+    for unit_res, unit_acc, unit_ziqr, unit_c in raw_outputs:
+        rate_results.extend(unit_res)
+        rate_accuracy.extend(unit_acc)
+        rate_zero_iqr.extend(unit_ziqr)
+        rate_cal.extend(unit_c)
 
     # --- Save per-rate results ---
     rate_df = pd.DataFrame(rate_results)
@@ -427,9 +460,8 @@ for TARGET_MISSING_RATE in MAR_RATES:
     all_cal.extend(rate_cal)
 
     elapsed = time.time() - t0
-    print(f"  [{rate_pct}] Done in {elapsed:.1f}s → {rate_file.name} ({n_expected} rows)")
+    print(f"  [{rate_pct}%] Done in {elapsed:.1f}s -> {rate_file.name} ({n_expected} rows)")
 
-    # Per-rate summary.
     summary = (
         rate_df.groupby(["classifier", "imputation", "scaling"], observed=True)
         .agg(mean_auc=("auc", "mean"), sd_auc=("auc", "std"), n=("auc", "count"))
@@ -448,13 +480,11 @@ print(f"\n{'='*72}")
 print(f"ALL RATES COMPLETE in {total_time:.1f}s")
 print(f"{'='*72}")
 
-# Combined results DataFrame.
 combined_df = pd.DataFrame(all_results)
 combined_file = MULTI_RATE_DIR / "wisconsin_multi_rate_all_classifiers.csv"
 combined_df.to_csv(combined_file, index=False)
 print(f"Combined results: {combined_file} ({len(combined_df)} rows)")
 
-# Backward-compatible copy of 20% results.
 pct20 = combined_df[combined_df["mar_rate"] == 0.20].drop(columns=["mar_rate"])
 legacy_file = RESULTS_DIR / "wisconsin_mar20_all_classifiers.csv"
 pct20.to_csv(legacy_file, index=False)
@@ -466,7 +496,6 @@ if all_accuracy:
     acc_file = MULTI_RATE_DIR / "imputation_accuracy_wbcd.csv"
     acc_df.to_csv(acc_file, index=False)
     print(f"Imputation accuracy: {acc_file}")
-
     acc_sum = (
         acc_df.groupby(["mar_rate", "imputation", "feature"], observed=True)
         .agg(n_units=("unit_id", "count"), total_masked=("n_masked", "sum"),
@@ -481,19 +510,17 @@ if all_zero_iqr:
     ziqr_file = MULTI_RATE_DIR / "robust_scaler_zero_iqr_wbcd.csv"
     ziqr_df.to_csv(ziqr_file, index=False)
     print(f"Zero-IQR audit: {ziqr_file}")
-
     ziqr_sum = (
         ziqr_df.groupby(["mar_rate", "imputation", "feature"], observed=True)
-        .agg(n_units=("unit_id", "count"),
-             pct_zero_iqr=("zero_iqr", "mean"))
+        .agg(n_units=("unit_id", "count"), pct_zero_iqr=("zero_iqr", "mean"))
         .round(4).reset_index()
     )
     ziqr_sum["pct_zero_iqr"] = (100 * ziqr_sum["pct_zero_iqr"]).round(1)
     ziqr_sum.to_csv(MULTI_RATE_DIR / "robust_scaler_zero_iqr_summary_wbcd.csv", index=False)
-    print("\nZero-IQR frequency (%) by rate × imputation × feature:")
+    print("\nZero-IQR frequency (%) by rate x imputation x feature:")
     print(ziqr_sum[ziqr_sum["pct_zero_iqr"] > 0].to_string(index=False))
 
-# --- Cross-rate comparison: Median+Robust+RBF-SVM interaction ---
+# --- Cross-rate highlight ---
 print(f"\n{'='*72}")
 print("CROSS-RATE: Median + Robust + RBF-SVM AUC vs MAR rate")
 print(f"{'='*72}")
@@ -501,9 +528,11 @@ highlight = combined_df[
     (combined_df["imputation"] == "median")
     & (combined_df["scaling"] == "robust")
     & (combined_df["classifier"] == "rbf_svm")
-].groupby("mar_rate").agg(mean_auc=("auc","mean"), sd_auc=("auc","std"),
-                           ci95_lower=("auc", lambda x: float(x.mean()) - 1.96*x.std()/np.sqrt(len(x))),
-                           ci95_upper=("auc", lambda x: float(x.mean()) + 1.96*x.std()/np.sqrt(len(x)))).round(4)
+].groupby("mar_rate").agg(
+    mean_auc=("auc","mean"), sd_auc=("auc","std"),
+    ci95_lower=("auc", lambda x: float(x.mean()) - 1.96*x.std()/np.sqrt(len(x))),
+    ci95_upper=("auc", lambda x: float(x.mean()) + 1.96*x.std()/np.sqrt(len(x)))
+).round(4)
 print(highlight.to_string())
 
 cross_rate = (
@@ -513,15 +542,15 @@ cross_rate = (
 )
 cross_rate.to_csv(MULTI_RATE_DIR / "multi_rate_condition_summary_wbcd.csv", index=False)
 
-# --- PR-AUC Supplementary Tables (replaces old F1 tables) ---
+# --- PR-AUC Supplementary Tables ---
 SUPP_DIR = RESULTS_DIR / "supplementary_tables"
 SUPP_DIR.mkdir(parents=True, exist_ok=True)
 
 if "pr_auc" in combined_df.columns:
     prauc_summary = (
         combined_df.groupby(["classifier", "imputation", "scaling", "mar_rate"], observed=True)["pr_auc"]
-        .agg(["mean", "std", "median", lambda x: np.percentile(x, 25),
-             lambda x: np.percentile(x, 75), "count"])
+        .agg(["mean", "std", "median",
+              lambda x: np.percentile(x, 25), lambda x: np.percentile(x, 75), "count"])
         .reset_index()
     )
     prauc_summary.columns = ["classifier", "imputation", "scaling", "mar_rate",
@@ -530,26 +559,9 @@ if "pr_auc" in combined_df.columns:
     prauc_summary[["mean_pr_auc", "sd_pr_auc", "median_pr_auc", "iqr_pr_auc"]] = (
         prauc_summary[["mean_pr_auc", "sd_pr_auc", "median_pr_auc", "iqr_pr_auc"]].round(4)
     )
-    # 20% rate for main supplementary table.
-    prauc_20 = prauc_summary[prauc_summary["mar_rate"] == 0.20].copy()
-    if not prauc_20.empty:
-        prauc_20["pr_auc_mean_sd"] = [
-            f"{m:.4f} ({s:.4f})" for m, s in zip(prauc_20["mean_pr_auc"], prauc_20["sd_pr_auc"])
-        ]
-        prauc_20["pr_auc_full"] = [
-            f"{m:.4f} ({s:.4f}) | {med:.4f} [{iqr:.4f}]"
-            for m, s, med, iqr in zip(
-                prauc_20["mean_pr_auc"], prauc_20["sd_pr_auc"],
-                prauc_20["median_pr_auc"], prauc_20["iqr_pr_auc"])
-        ]
-        prauc_table = prauc_20[["classifier", "imputation", "scaling",
-                                 "No scaling", "Standard", "Robust"]].copy()  # placeholder pivoting below
-        # Write full long-format summary.
-        prauc_summary.to_csv(SUPP_DIR / "wbcd_pr_auc_by_condition.csv", index=False)
-        print(f"PR-AUC supplementary: {SUPP_DIR / 'wbcd_pr_auc_by_condition.csv'}")
-
-    # All rates.
+    prauc_summary.to_csv(SUPP_DIR / "wbcd_pr_auc_by_condition.csv", index=False)
     prauc_summary.to_csv(MULTI_RATE_DIR / "pr_auc_summary_wbcd.csv", index=False)
+    print(f"PR-AUC supplementary: {SUPP_DIR / 'wbcd_pr_auc_by_condition.csv'}")
 
 # --- Calibration Metrics (LR & RF only) ---
 CAL_DIR = RESULTS_DIR / "calibration_metrics"
@@ -559,11 +571,10 @@ if all_cal:
     cal_df = pd.DataFrame(all_cal)
     cal_df.to_csv(MULTI_RATE_DIR / "calibration_metrics_wbcd_raw.csv", index=False)
 
-    # Summary: Mean (SD) | Median [IQR] per classifier × imputation × scaling (20% rate).
     cal_20 = cal_df[cal_df["mar_rate"] == 0.20].copy()
     if not cal_20.empty:
         cal_metrics = ["brier_score", "log_loss", "calibration_slope",
-                        "calibration_intercept", "calibration_intercept_fixed_slope"]
+                       "calibration_intercept", "calibration_intercept_fixed_slope"]
         cal_summaries = []
         for metric in cal_metrics:
             agg = (
@@ -573,36 +584,22 @@ if all_cal:
                 .reset_index()
             )
             agg.columns = ["classifier", "imputation", "scaling",
-                            f"{metric}_mean", f"{metric}_sd",
-                            f"{metric}_median", f"{metric}_q1", f"{metric}_q3"]
+                           f"{metric}_mean", f"{metric}_sd",
+                           f"{metric}_median", f"{metric}_q1", f"{metric}_q3"]
             agg[f"{metric}_iqr"] = agg[f"{metric}_q3"] - agg[f"{metric}_q1"]
-            agg[f"{metric}_formatted"] = [
-                f"{m:.4f} ({s:.4f})"
-                for m, s in zip(agg[f"{metric}_mean"], agg[f"{metric}_sd"])
-            ]
-            agg[f"{metric}_full"] = [
-                f"{m:.4f} ({s:.4f}) | {med:.4f} [{iqr:.4f}]"
-                for m, s, med, iqr in zip(
-                    agg[f"{metric}_mean"], agg[f"{metric}_sd"],
-                    agg[f"{metric}_median"], agg[f"{metric}_iqr"])
-            ]
             cal_summaries.append(agg)
 
-        # Merge all metric summaries.
-        from functools import reduce
         cal_merged = reduce(lambda l, r: pd.merge(l, r, on=["classifier", "imputation", "scaling"], how="outer"), cal_summaries)
         cal_merged.to_csv(CAL_DIR / "wbcd_calibration_summary.csv", index=False)
         print(f"Calibration metrics: {CAL_DIR / 'wbcd_calibration_summary.csv'}")
 
-        # Also save per-rate calibration summaries.
         for mr in cal_df["mar_rate"].unique():
             cal_mr = cal_df[cal_df["mar_rate"] == mr]
             cal_mr_agg = []
             for metric in cal_metrics:
                 agg_mr = (
                     cal_mr.groupby(["classifier", "imputation", "scaling"], observed=True)[metric]
-                    .agg(["mean", "std", "median"])
-                    .reset_index().round(6)
+                    .agg(["mean", "std", "median"]).reset_index().round(6)
                 )
                 agg_mr.columns = ["classifier", "imputation", "scaling",
                                    f"{metric}_mean", f"{metric}_sd", f"{metric}_median"]

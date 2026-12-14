@@ -56,6 +56,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import RepeatedStratifiedKFold
 from sklearn.svm import SVC
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.linear_model import LogisticRegression as LogRegCalibrator
 from sklearn.linear_model import LinearRegression
 
@@ -469,7 +470,7 @@ else:
                                 p_clipped = np.clip(p_hat, 1e-6, 1.0 - 1e-6)
                                 logit_p = np.log(p_clipped / (1.0 - p_clipped))
                                 cal_model = LogRegCalibrator(fit_intercept=True, solver="lbfgs", max_iter=1000)
-                                cal_model.fit(logit_p.reshape(-1, 1), y_train)
+                                cal_model.fit(logit_p.reshape(-1, 1), y_val)
                                 cal_slope = float(cal_model.coef_[0, 0])
                                 cal_intercept = float(cal_model.intercept_[0])
                                 # Intercept with slope fixed to 1 via LinearRegression on logit scores.
