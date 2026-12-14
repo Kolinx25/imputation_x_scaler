@@ -1,0 +1,13 @@
+dataset,classifier,scaling,n_splits,mean_auc,sd_auc,auc_mean_sd
+Pima complete-case (N=392),logistic_regression,none,25,0.8195,0.053,0.8195 (0.0530)
+Pima complete-case (N=392),logistic_regression,robust,25,0.8474,0.0411,0.8474 (0.0411)
+Pima complete-case (N=392),logistic_regression,standard,25,0.8471,0.0412,0.8471 (0.0412)
+Pima complete-case (N=392),random_forest,none,25,0.8426,0.0514,0.8426 (0.0514)
+Pima complete-case (N=392),random_forest,robust,25,0.8425,0.0517,0.8425 (0.0517)
+Pima complete-case (N=392),random_forest,standard,25,0.8424,0.0523,0.8424 (0.0523)
+Pima complete-case (N=392),rbf_svm,none,25,0.8203,0.0479,0.8203 (0.0479)
+Pima complete-case (N=392),rbf_svm,robust,25,0.8357,0.0447,0.8357 (0.0447)
+Pima complete-case (N=392),rbf_svm,standard,25,0.8368,0.0448,0.8368 (0.0448)
+Pima complete-case (N=392),logistic_regression,averaged_over_scalers,75,0.838,0.0468,0.8380 (0.0468)
+Pima complete-case (N=392),random_forest,averaged_over_scalers,75,0.8425,0.0511,0.8425 (0.0511)
+Pima complete-case (N=392),rbf_svm,averaged_over_scalers,75,0.8309,0.0458,0.8309 (0.0458)
